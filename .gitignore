@@ -1,0 +1,4 @@
+/target
+/flint-plugin-deps
+*.flintplugin
+.DS_Store
