@@ -1,7 +1,7 @@
 schema = "spark/1"
 id = "dev.flint.deps"
 name = "依赖体检"
-version = "0.1.0"
+version = "0.1.1"
 description = "检查 brew / npm / pip 的可升级包，显示当前 → 最新版本，复制升级命令"
 entry = "flint-plugin-deps"
 # A check is something you run and then read for a while; the launcher's page

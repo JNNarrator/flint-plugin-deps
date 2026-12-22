@@ -307,6 +307,9 @@ impl App {
         action: &str,
     ) {
         match (item, action) {
+            // The first-run row is one big target for the scan: the toolbar
+            // chip sits at the end of a row of filters and is easy to miss.
+            (Some(_), "scan") => self.scan(reader, writer),
             (Some(id), "copy") => self.copy_command(reader, writer, id),
             (Some(id), _) => self.copy_command(reader, writer, id),
             (None, "scan") => self.scan(reader, writer),
@@ -385,7 +388,7 @@ impl App {
     fn build_view(&self) -> Value {
         let needle = self.query.trim().to_lowercase();
         let filter = self.filter.as_str();
-        let items: Vec<Value> = self
+        let mut items: Vec<Value> = self
             .pkgs
             .iter()
             .filter(|pkg| filter.is_empty() || filter == pkg.manager.label())
@@ -399,6 +402,24 @@ impl App {
             .take(100)
             .map(pkg_item)
             .collect();
+        // Before the first check the list is empty and the only useful action
+        // is the scan. Make it a row, not just a chip at the end of the bar.
+        if !self.scanned {
+            items.insert(
+                0,
+                json!({
+                    "id": 1,
+                    "title": "检查可升级的包",
+                    "subtitle": "brew · npm · pip",
+                    "icon": { "kind": "symbol", "name": "package" },
+                    "actions": [
+                        { "id": "scan", "title": "检查", "kind": "custom", "primary": true },
+                        { "id": "scan", "title": "检查", "kind": "custom", "primary": false }
+                    ],
+                    "source": PLUGIN_ID
+                }),
+            );
+        }
 
         let mut actions = vec![json!({
             "id": "scan",
@@ -423,15 +444,22 @@ impl App {
             }));
         }
 
+        // Empty filters ("全部 0 / brew 0 …") read as "nothing to upgrade"
+        // rather than "not checked yet", so they only appear after a scan.
+        let filters: Vec<Value> = if self.scanned {
+            vec![
+                json!({ "id": "filter:", "label": "全部", "selected": filter.is_empty(), "count": self.pkgs.len() }),
+                json!({ "id": "filter:brew", "label": "brew", "selected": filter == "brew", "count": self.count(Manager::Brew) }),
+                json!({ "id": "filter:npm", "label": "npm", "selected": filter == "npm", "count": self.count(Manager::Npm) }),
+                json!({ "id": "filter:pip", "label": "pip", "selected": filter == "pip", "count": self.count(Manager::Pip) }),
+            ]
+        } else {
+            Vec::new()
+        };
         json!({
             "List": {
                 "items": items,
-                "filters": [
-                    { "id": "filter:", "label": "全部", "selected": filter.is_empty(), "count": self.pkgs.len() },
-                    { "id": "filter:brew", "label": "brew", "selected": filter == "brew", "count": self.count(Manager::Brew) },
-                    { "id": "filter:npm", "label": "npm", "selected": filter == "npm", "count": self.count(Manager::Npm) },
-                    { "id": "filter:pip", "label": "pip", "selected": filter == "pip", "count": self.count(Manager::Pip) }
-                ],
+                "filters": filters,
                 "actions": actions
             }
         })
