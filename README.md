@@ -37,3 +37,7 @@ cp target/release/flint-plugin-deps .
 flint plugin pack .            # → dev.flint.deps-0.1.0.flintplugin
 flint plugin install dev.flint.deps-0.1.0.flintplugin
 ```
+
+## 发布
+
+`git tag v<version> && git push origin v<version>` 触发 release workflow：macOS universal（arm64 + x86_64）与 Windows x86_64 各打一个 `.flintplugin`，并上传到 GitHub Release。也可以用 `workflow_dispatch` 对已有 tag 重新构建（`publish=false` 时只留 artifact，不动 release）。
