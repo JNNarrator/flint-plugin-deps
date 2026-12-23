@@ -22,7 +22,7 @@
 use std::io::{Read, Write};
 use std::time::Instant;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 const PLUGIN_ID: &str = "dev.flint.deps";
@@ -54,7 +54,7 @@ fn main() -> std::io::Result<()> {
             }
             "open_window" => json!({
                 "id": request.id,
-                "result": app.open_window()
+                "result": app.open_window(&mut reader, &mut writer)
             }),
             "window_event" => json!({
                 "id": request.id,
@@ -109,7 +109,7 @@ fn write_frame(writer: &mut impl Write, value: &Value) -> std::io::Result<()> {
 // Data
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum Manager {
     Brew,
     Npm,
@@ -175,13 +175,23 @@ impl Manager {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Pkg {
     manager: Manager,
     name: String,
     current: String,
     latest: String,
     command: String,
+}
+
+/// The last scan, kept in `storage.kv` so reopening the window (or restarting
+/// the launcher) shows results instead of an empty page. The scan itself is a
+/// network query and cannot run inside `open_window`'s three seconds.
+#[derive(Debug, Serialize, Deserialize)]
+struct Cache {
+    pkgs: Vec<Pkg>,
+    notes: Vec<String>,
+    summary: String,
 }
 
 #[derive(Debug, Default)]
@@ -242,13 +252,18 @@ impl App {
         })]
     }
 
-    fn open_window(&mut self) -> Value {
+    fn open_window(&mut self, reader: &mut impl Read, writer: &mut impl Write) -> Value {
         self.query.clear();
         self.window = None;
-        self.status = Some(if self.scanned {
-            "上次检查的结果 · 点「重新检查」刷新".to_string()
+        let cached = if self.scanned {
+            None
         } else {
-            "点「检查」读取 brew / npm / pip 的可升级包（首次会请求运行命令）".to_string()
+            self.load_cache(reader, writer)
+        };
+        self.status = Some(match cached {
+            Some(summary) => format!("上次检查：{summary} · 点「重新检查」刷新"),
+            None if self.scanned => "上次检查的结果 · 点「重新检查」刷新".to_string(),
+            None => "点「检查」读取 brew / npm / pip 的可升级包（首次会请求运行命令）".to_string(),
         });
         json!({
             "title": "依赖体检",
@@ -326,12 +341,67 @@ impl App {
     }
 
     fn scan(&mut self, reader: &mut impl Read, writer: &mut impl Write) {
+        // The absolute candidates go out together, so brew / npm / pip run at
+        // the same time instead of one after another. Pip has four places to
+        // look, brew and npm two each: 8 calls, the host's in-flight cap.
+        let mut batch: Vec<(Manager, &'static str)> = Vec::new();
+        for manager in [Manager::Brew, Manager::Npm] {
+            for program in &manager.programs()[..2] {
+                batch.push((manager, program));
+            }
+        }
+        for program in Manager::Pip.programs() {
+            batch.push((Manager::Pip, program));
+        }
+        let calls: Vec<(&str, Value)> = batch
+            .iter()
+            .map(|(manager, program)| {
+                (
+                    "shell.exec",
+                    json!({ "program": program, "args": manager.args() }),
+                )
+            })
+            .collect();
+        let replies = ask_host_many(reader, writer, &calls);
+
         let mut pkgs = Vec::new();
         let mut notes = Vec::new();
         for manager in [Manager::Brew, Manager::Npm, Manager::Pip] {
-            match run_manager(manager, reader, writer) {
-                Ok(mut found) => pkgs.append(&mut found),
-                Err(note) => notes.push(note),
+            let covered = batch.iter().filter(|(candidate, _)| *candidate == manager).count();
+            let mut handled = false;
+            for (index, (candidate, _program)) in batch.iter().enumerate() {
+                if *candidate != manager {
+                    continue;
+                }
+                match &replies[index] {
+                    Ok(reply) => {
+                        match stdout_of(reply) {
+                            Ok(stdout) => match manager.parse(stdout) {
+                                Ok(mut found) => pkgs.append(&mut found),
+                                Err(error) => {
+                                    notes.push(format!("{}：{error}", manager.label()));
+                                }
+                            },
+                            Err(note) => notes.push(format!("{}：{note}", manager.label())),
+                        }
+                        handled = true;
+                        break;
+                    }
+                    Err(error) if error.contains("was not found") => continue,
+                    Err(error) => {
+                        notes.push(format!("{}：{error}", manager.label()));
+                        handled = true;
+                        break;
+                    }
+                }
+            }
+            if !handled {
+                // A PATH-only install the absolute paths missed; this is the
+                // only case that still pays a sequential round trip.
+                match run_manager_from(manager, covered, reader, writer) {
+                    Ok(mut found) => pkgs.append(&mut found),
+                    Err(note) => notes.push(note),
+                }
             }
         }
         self.pkgs = pkgs;
@@ -349,7 +419,44 @@ impl App {
             summary.push('；');
             summary.push_str(&self.notes.join("；"));
         }
-        self.status = Some(summary);
+        self.status = Some(summary.clone());
+        // Keep the result for the next open (including after a restart): the
+        // scan is a network query and cannot run inside open_window's budget.
+        let cache = Cache {
+            pkgs: self.pkgs.clone(),
+            notes: self.notes.clone(),
+            summary,
+        };
+        if let Ok(value) = serde_json::to_value(&cache) {
+            let _ = ask_host(
+                reader,
+                writer,
+                "storage.kv",
+                json!({ "op": "set", "key": "deps-last", "value": value }),
+            );
+        }
+    }
+
+    /// The last scan, if this plugin has one. Returns its summary so the
+    /// status can say how old the rows are; the rows themselves are already
+    /// in the view.
+    fn load_cache(&mut self, reader: &mut impl Read, writer: &mut impl Write) -> Option<String> {
+        let reply = ask_host(
+            reader,
+            writer,
+            "storage.kv",
+            json!({ "op": "get", "key": "deps-last" }),
+        )
+        .ok()?;
+        let value = reply.get("value")?;
+        if value.is_null() {
+            return None;
+        }
+        let cache: Cache = serde_json::from_value(value.clone()).ok()?;
+        self.pkgs = cache.pkgs;
+        self.notes = cache.notes;
+        self.scanned = true;
+        Some(cache.summary)
     }
 
     fn count(&self, manager: Manager) -> usize {
@@ -496,13 +603,16 @@ fn row_id(pkg: &Pkg) -> u64 {
 // Scanning
 // ---------------------------------------------------------------------------
 
-fn run_manager(
+/// Try the candidates a pipeline did not cover (the PATH name, when the
+/// absolute paths were missing). Kept for the rare install the pipeline missed.
+fn run_manager_from(
     manager: Manager,
+    skip: usize,
     reader: &mut impl Read,
     writer: &mut impl Write,
 ) -> Result<Vec<Pkg>, String> {
     let mut last = String::new();
-    for program in manager.programs() {
+    for program in &manager.programs()[skip..] {
         match shell(reader, writer, program, manager.args()) {
             Ok(stdout) => {
                 return manager
@@ -516,11 +626,7 @@ fn run_manager(
             Err(error) => return Err(format!("{}：{error}", manager.label())),
         }
     }
-    Err(format!(
-        "{} 未安装（{}）",
-        manager.label(),
-        last
-    ))
+    Err(format!("{} 未安装（{}）", manager.label(), last))
 }
 
 /// Run one read-only command. Exit codes are deliberately not treated as
@@ -538,15 +644,20 @@ fn shell(
         "shell.exec",
         json!({ "program": program, "args": args }),
     )?;
-    let stdout = reply.get("stdout").and_then(Value::as_str).unwrap_or("");
-    let timed_out = reply
+    Ok(stdout_of(&reply)?.to_string())
+}
+
+/// The stdout of a `shell.exec` answer. Exit codes are not a verdict here (see
+/// `shell`); a timeout is.
+fn stdout_of(reply: &Value) -> Result<&str, String> {
+    if reply
         .get("timed_out")
         .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if timed_out {
+        .unwrap_or(false)
+    {
         return Err("命令超时".to_string());
     }
-    Ok(stdout.to_string())
+    Ok(reply.get("stdout").and_then(Value::as_str).unwrap_or(""))
 }
 
 fn parse_brew(text: &str) -> Result<Vec<Pkg>, String> {
@@ -694,14 +805,18 @@ fn cask_name(cask: &Value) -> String {
 // Host calls
 // ---------------------------------------------------------------------------
 
+fn next_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 fn ask_host(
     reader: &mut impl Read,
     writer: &mut impl Write,
     capability: &str,
     args: Value,
 ) -> Result<Value, String> {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let id = next_id();
     let request = json!({
         "id": id,
         "method": "host",
@@ -723,6 +838,64 @@ fn ask_host(
         }
         return Ok(value.get("result").cloned().unwrap_or(Value::Null));
     }
+}
+
+/// Send several host calls before reading any answer. The host handles each
+/// one on its own thread, so brew, npm and pip overlap instead of adding up:
+/// the sequential scan took ~9 s, the pipeline is bounded by the slowest
+/// manager (~5 s for `pip list --outdated`).
+fn ask_host_many(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    calls: &[(&str, Value)],
+) -> Vec<Result<Value, String>> {
+    let ids: Vec<u64> = calls.iter().map(|_| next_id()).collect();
+    for (id, (capability, args)) in ids.iter().zip(calls) {
+        let request = json!({
+            "id": id,
+            "method": "host",
+            "params": { "capability": capability, "args": args }
+        });
+        if let Err(error) = write_frame(writer, &request) {
+            return calls.iter().map(|_| Err(error.to_string())).collect();
+        }
+    }
+    let mut results: Vec<Option<Result<Value, String>>> = vec![None; calls.len()];
+    let mut remaining = calls.len();
+    while remaining > 0 {
+        let value = match read_raw(reader) {
+            Ok(Some(value)) => value,
+            Ok(None) => break,
+            Err(error) => {
+                return calls.iter().map(|_| Err(error.to_string())).collect();
+            }
+        };
+        // A request from the host (it carries `method`) is not an answer; a
+        // window event cannot arrive while this event is being processed.
+        let Some(id) = value.get("id").and_then(Value::as_u64) else {
+            continue;
+        };
+        if value.get("method").is_some() {
+            continue;
+        }
+        let Some(index) = ids.iter().position(|candidate| *candidate == id) else {
+            continue;
+        };
+        let result = if let Some(error) = value.get("error") {
+            Err(error
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| error.to_string()))
+        } else {
+            Ok(value.get("result").cloned().unwrap_or(Value::Null))
+        };
+        results[index] = Some(result);
+        remaining -= 1;
+    }
+    results
+        .into_iter()
+        .map(|result| result.unwrap_or_else(|| Err("host closed the pipe".to_string())))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
