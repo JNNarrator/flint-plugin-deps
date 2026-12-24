@@ -38,6 +38,15 @@
 //! `pip3 cache dir` + `du -sk`); cleaning runs only after the same second
 //! click an uninstall uses, and the commands only remove caches, never
 //! installed packages.
+//!
+//! Two things make the numbers honest. `brew cleanup` on its own keeps the
+//! current version of every installed formula (by design: reinstalling should
+//! not re-download), so it frees almost nothing on a cache full of bottles;
+//! `--prune=all` is the flag that empties the download cache. And npm's clean
+//! only removes `_cacache`, not the whole `~/.npm`, so that is what is
+//! measured. After a successful clean the size is measured again straight
+//! away, and the row shows the drop (`820 MB → 12 MB`) instead of leaving the
+//! old number next to "刚刚清理".
 
 use std::io::{Read, Write};
 use std::time::Instant;
@@ -230,17 +239,32 @@ impl Manager {
 
     /// The argv that empties this manager's cache.
     ///
-    /// None of these touch installed packages: `brew cleanup` removes old
-    /// versions and downloaded files, `npm cache clean` the tarball cache,
-    /// `pip3 cache purge` the wheel cache. npm 7+ refuses `cache clean`
-    /// without `--force`, which is why it is there.
+    /// None of these touch installed packages: `brew cleanup --prune=all`
+    /// removes every downloaded bottle and old version (plain `cleanup` keeps
+    /// the current version of each installed formula, which on a full cache
+    /// frees almost nothing), `npm cache clean` the tarball cache, `pip3 cache
+    /// purge` the wheel cache. npm 7+ refuses `cache clean` without `--force`,
+    /// which is why it is there.
     fn clean_args(self) -> Vec<String> {
         let args: Vec<&str> = match self {
-            Manager::Brew => vec!["cleanup"],
+            Manager::Brew => vec!["cleanup", "--prune=all"],
             Manager::Npm => vec!["cache", "clean", "--force"],
             Manager::Pip => vec!["cache", "purge"],
         };
         args.into_iter().map(str::to_string).collect()
+    }
+
+    /// What a clean deletes, for the confirmation line. The wording says
+    /// what is kept (installed packages) and, for brew, what is lost (the
+    /// downloaded bottles come back on the next install or upgrade).
+    fn clean_note(self) -> &'static str {
+        match self {
+            Manager::Brew => {
+                "清掉已下载的安装包缓存与旧版本，已安装的包不动；下次安装或升级会重新下载"
+            }
+            Manager::Npm => "只删 npm 的下载缓存，已安装的包不动",
+            Manager::Pip => "只删 pip 的 wheel 缓存，已安装的包不动",
+        }
     }
 
     fn clean_text(self) -> String {
@@ -324,20 +348,34 @@ struct ManagerCache {
     /// Windows, or a path the size command refused).
     #[serde(default)]
     bytes: Option<u64>,
-    /// Set after a successful clean: the size on screen is stale until the
-    /// next measurement, and the row says so instead of pretending.
+    /// Set after a clean that could not be measured again: the size on screen
+    /// is stale, and the row says so instead of pretending.
     #[serde(default)]
     cleaned: bool,
+    /// The size from before a successful clean, so the row can show the drop
+    /// (`820 MB → 12 MB`) until the next scan replaces both. `None` until a
+    /// clean has happened; an older cache has no field and loads as `None`.
+    #[serde(default)]
+    before: Option<u64>,
 }
 
 impl ManagerCache {
     fn subtitle(&self) -> String {
         if self.cleaned {
-            return "刚刚清理 · 点「重新检查」重新测量".to_string();
+            return match self.before {
+                Some(before) => format!(
+                    "刚刚清理（清理前 {}）· 点「重新检查」重新测量",
+                    human_bytes(before)
+                ),
+                None => "刚刚清理 · 点「重新检查」重新测量".to_string(),
+            };
         }
-        match self.bytes {
-            Some(bytes) => human_bytes(bytes),
-            None => "大小未知".to_string(),
+        match (self.before, self.bytes) {
+            (Some(before), Some(after)) => {
+                format!("{} → {}（已清理）", human_bytes(before), human_bytes(after))
+            }
+            (_, Some(bytes)) => human_bytes(bytes),
+            (_, None) => "大小未知".to_string(),
         }
     }
 
@@ -686,7 +724,7 @@ impl App {
                         if dir.is_empty() {
                             notes.push(format!("{}：没有报告缓存目录", manager.label()));
                         } else {
-                            found.push((*manager, dir));
+                            found.push((*manager, measure_dir(*manager, &dir)));
                         }
                     }
                     Err(note) => notes.push(format!("{}：{note}", manager.label())),
@@ -726,6 +764,7 @@ impl App {
                 dir: dir.clone(),
                 bytes,
                 cleaned: false,
+                before: None,
             });
         }
         self.caches = caches;
@@ -1050,21 +1089,22 @@ impl App {
         }
         self.pending_cleanup = Some(id);
         self.status = Some(format!(
-            "再点一次「确认清理」运行：{}（{}，只删缓存与旧版本，已装包不动）",
+            "再点一次「确认清理」运行：{}（{}，{}）",
             cache.manager.clean_text(),
-            cache.dir
+            cache.dir,
+            cache.manager.clean_note()
         ));
     }
 
-    /// Second click: run the cleanup and mark the row as stale instead of
-    /// inventing a new size. Measuring again would mean another `du` inside
-    /// the same event, and a cleanup can already use most of its budget.
+    /// Second click: run the cleanup, then measure the directory again so the
+    /// row shows what was actually freed. A clean that cannot be measured
+    /// leaves the row marked stale rather than pretending the old size holds.
     fn clean(&mut self, reader: &mut impl Read, writer: &mut impl Write, id: u64) {
-        let Some(manager) = self
+        let Some((manager, dir, old_bytes)) = self
             .caches
             .iter()
             .find(|cache| cache_row_id(cache.manager) == id)
-            .map(|cache| cache.manager)
+            .map(|cache| (cache.manager, cache.dir.clone(), cache.bytes))
         else {
             self.pending_cleanup = None;
             self.status = Some("这条记录已经过期，点「重新检查」".to_string());
@@ -1086,18 +1126,37 @@ impl App {
                     return;
                 }
                 if reply.get("code").and_then(Value::as_i64).unwrap_or(0) == 0 {
+                    // Measure before reporting: the point of 清理 is that the
+                    // number goes down, and leaving the old size beside
+                    // "刚刚清理" reads as if nothing happened.
+                    let after = measure_again(reader, writer, &dir);
                     if let Some(cache) = self
                         .caches
                         .iter_mut()
                         .find(|cache| cache_row_id(cache.manager) == id)
                     {
-                        cache.cleaned = true;
+                        cache.before = old_bytes;
+                        match after {
+                            Some(bytes) => {
+                                cache.bytes = Some(bytes);
+                                cache.cleaned = false;
+                            }
+                            None => cache.cleaned = true,
+                        }
                     }
                     self.save_report(reader, writer);
-                    self.status = Some(format!(
-                        "已清理 {} 缓存 · 点「重新检查」重新测量",
-                        manager.label()
-                    ));
+                    self.status = Some(match (old_bytes, after) {
+                        (Some(before), Some(after)) => format!(
+                            "已清理 {} 缓存：{} → {}",
+                            manager.label(),
+                            human_bytes(before),
+                            human_bytes(after)
+                        ),
+                        (None, Some(after)) => {
+                            format!("已清理 {} 缓存：{}", manager.label(), human_bytes(after))
+                        }
+                        _ => format!("已清理 {} 缓存 · 点「重新检查」重新测量", manager.label()),
+                    });
                 } else {
                     self.status = Some(format!("{} 没有成功：{}", text, failure_text(&reply)));
                 }
@@ -1456,6 +1515,30 @@ fn parse_size(text: &str) -> Option<u64> {
     } else {
         value
     })
+}
+
+/// The directory a clean actually empties, which is not always the one the
+/// manager reports. `npm config get cache` names the whole `~/.npm`, but
+/// `npm cache clean` only removes `_cacache` (logs and `_npx` stay), so
+/// measuring the parent would show the same size before and after cleaning.
+/// brew and pip report the directory their clean empties.
+fn measure_dir(manager: Manager, reported: &str) -> String {
+    if manager == Manager::Npm {
+        let cache = std::path::Path::new(reported).join("_cacache");
+        if cache.is_dir() {
+            return cache.to_string_lossy().into_owned();
+        }
+    }
+    reported.to_string()
+}
+
+/// Measure one directory again right after a clean. Best effort: the clean
+/// already succeeded, so a failure here only leaves the row marked stale.
+fn measure_again(reader: &mut impl Read, writer: &mut impl Write, dir: &str) -> Option<u64> {
+    let (program, args) = size_command(dir);
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let reply = exec(reader, writer, program, &argv).ok()?;
+    stdout_of(&reply).ok().and_then(parse_size)
 }
 
 /// The command that measures a directory, as (program, argv).
@@ -1952,8 +2035,12 @@ mod tests {
 
     #[test]
     fn cache_commands_match_each_manager() {
-        assert_eq!(Manager::Brew.clean_args(), ["cleanup"]);
-        assert_eq!(Manager::Brew.clean_text(), "brew cleanup");
+        // Plain `brew cleanup` keeps the current version of every installed
+        // formula, so a cache full of bottles barely shrinks; `--prune=all`
+        // is what actually empties it. Installed packages are still untouched.
+        assert_eq!(Manager::Brew.clean_args(), ["cleanup", "--prune=all"]);
+        assert_eq!(Manager::Brew.clean_text(), "brew cleanup --prune=all");
+        assert!(Manager::Brew.clean_note().contains("重新下载"));
         // npm 7+ refuses `cache clean` without --force.
         assert_eq!(Manager::Npm.clean_args(), ["cache", "clean", "--force"]);
         assert_eq!(Manager::Npm.clean_text(), "npm cache clean --force");
@@ -2045,6 +2132,53 @@ mod tests {
         assert_eq!(report.caches[0].bytes, None);
         assert!(!report.caches[0].cleaned);
         assert_eq!(report.caches[0].subtitle(), "大小未知");
+    }
+
+    #[test]
+    fn a_cleaned_row_shows_the_drop_until_the_next_scan() {
+        let mut cache = ManagerCache {
+            manager: Manager::Brew,
+            dir: "/opt/homebrew/Cellar".into(),
+            bytes: Some(820 * 1024 * 1024),
+            cleaned: false,
+            before: None,
+        };
+        assert_eq!(cache.subtitle(), "820 MB");
+        // Clean succeeded and was measured again: the row shows before → after.
+        cache.before = Some(820 * 1024 * 1024);
+        cache.bytes = Some(12 * 1024 * 1024);
+        assert_eq!(cache.subtitle(), "820 MB → 12 MB（已清理）");
+        // Clean succeeded but the second measurement did not: say it is stale
+        // and keep the old size for context, rather than showing it as current.
+        cache.cleaned = true;
+        assert_eq!(
+            cache.subtitle(),
+            "刚刚清理（清理前 820 MB）· 点「重新检查」重新测量"
+        );
+        // A fresh scan builds a row with no `before`, so the arrow disappears.
+        cache.cleaned = false;
+        cache.before = None;
+        cache.bytes = Some(11 * 1024 * 1024);
+        assert_eq!(cache.subtitle(), "11 MB");
+    }
+
+    #[test]
+    fn npm_is_measured_at_the_cacache_directory_it_actually_cleans() {
+        let root = std::env::temp_dir().join(format!("flint-deps-measure-{}", std::process::id()));
+        let cache = root.join("_cacache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let reported = root.to_string_lossy().into_owned();
+        // `npm cache clean` only removes _cacache; measuring the parent would
+        // show the same size before and after.
+        assert_eq!(
+            measure_dir(Manager::Npm, &reported),
+            cache.to_string_lossy()
+        );
+        assert_eq!(measure_dir(Manager::Brew, &reported), reported);
+        // No _cacache yet: keep what the manager reported.
+        std::fs::remove_dir_all(&cache).unwrap();
+        assert_eq!(measure_dir(Manager::Npm, &reported), reported);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

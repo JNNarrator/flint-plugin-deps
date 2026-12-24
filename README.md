@@ -7,7 +7,7 @@
 - **复制**：点行复制该包的升级命令（`brew upgrade xz` / `npm install -g foo@latest` / `pip3 install -U foo`），「复制全部命令」把整页拼成多行脚本。
 - **不替你升级**：插件只复制命令。升级是不可逆的，不该因为权限提示被允许过一次就悄悄执行。
 - **删除（二次确认）**：行的次要动作「删除」只把要执行的命令写到状态栏，不运行任何东西；再点一次行上的「确认卸载」（或状态栏的「确认卸载 x」）才会执行。删除后该行消失，缓存作废，下次打开窗口提示重新检查。
-- **缓存（同一个窗口的第二个模式）**：模式切换单独占一行（分段控件），不和「全部 / brew / npm / pip」这些筛选 chip 挤在一起——切模式会整页换内容，筛选 chip 也会跟着出现或消失，同一行会让工具栏一会儿长一会儿短。缓存模式每个包管理器一行，显示缓存目录占用的空间；「清理」同样是二次确认，只删缓存与旧版本，不动已安装的包。
+- **缓存（同一个窗口的第二个模式）**：模式切换单独占一行（分段控件），不和「全部 / brew / npm / pip」这些筛选 chip 挤在一起——切模式会整页换内容，筛选 chip 也会跟着出现或消失，同一行会让工具栏一会儿长一会儿短。缓存模式每个包管理器一行，显示缓存目录占用的空间；「清理」同样是二次确认，只删缓存（brew 用 `cleanup --prune=all`，已装包不动），清理完立刻重新测量并显示 `清理前 → 清理后`。
 
 ## 权限
 
@@ -22,14 +22,16 @@
 
 | 管理器 | 目录从哪来（只读） | 大小怎么量 | 清理命令 |
 | --- | --- | --- | --- |
-| brew | `brew --cache` | `du -sk` | `brew cleanup` |
-| npm | `npm config get cache` | `du -sk` | `npm cache clean --force` |
+| brew | `brew --cache` | `du -sk` | `brew cleanup --prune=all` |
+| npm | `npm config get cache`（再量 `_cacache`） | `du -sk` | `npm cache clean --force` |
 | pip | `pip3 cache dir` | `du -sk` | `pip3 cache purge` |
 
 - **两步**：先并行问三个目录，再并行量三份大小（`du` 走磁盘，三份一起量只付一次时间）。
 - **Windows 没有 `du`**：改用一次 PowerShell 的 `Get-ChildItem -Recurse | Measure-Object`；量不到就显示「大小未知」，清理命令照常可用。
-- **确认文案带目录**：「再点一次「确认清理」运行：`brew cleanup`（`~/Library/Caches/Homebrew`，只删缓存与旧版本，已装包不动）」。清理只删缓存，不卸载任何包。
-- **清理后不假装重新测量**：行会变成「刚刚清理 · 点「重新检查」重新测量」，因为再跑一次 `du` 会和清理本身抢同一段时间预算。
+- **确认文案带目录**：「再点一次「确认清理」运行：`brew cleanup --prune=all`（`~/Library/Caches/Homebrew`，清掉已下载的安装包缓存与旧版本，已安装的包不动；下次安装或升级会重新下载）」。清理只删缓存，不卸载任何包。
+- **为什么 brew 带 `--prune=all`**：普通 `brew cleanup` 会保留每个已安装 formula 当前版本的下载缓存（为了重装不再下载），所以满缓存时几乎什么都不删——实测 820 MB 一点没少。`--prune=all` 才会真正清掉这些 bottle；已装的包和 cask 不受影响，只是下次安装/升级要重新下载。`-s`（scrub）不够：它只多删已卸载包的缓存。
+- **npm 量的是 `_cacache`**：`npm config get cache` 给出整个 `~/.npm`，但 `npm cache clean --force` 只删其中的 `_cacache`（`_logs`、`_npx` 保留）。量整个 `~/.npm` 会出现「清了但数字没怎么降」，所以测量（和确认文案里的目录）都指向 `_cacache`。
+- **清理后立刻重新测量**：清理成功后单独再跑一次 `du -sk`（只量被清的那个目录），行直接显示 `820 MB → 12 MB（已清理）`，工具栏汇总同步更新；下次「重新检查」后箭头消失。只有第二次测量拿不到结果时行才标成「刚刚清理（清理前 820 MB）· 点「重新检查」重新测量」。
 - **两个模式互不覆盖**：可升级结果存 `deps-last`，缓存结果存 `cache-last`。
 - **模式行为独立一行**：chip 带 `"group":"mode"`，宿主把这一类画成单独的分段控件；旧宿主不认识该字段时会照旧画在同一行（0.3.0 的样子），功能不受影响。
 
@@ -66,8 +68,8 @@
 cargo test
 cargo build --release
 cp target/release/flint-plugin-deps .
-flint plugin pack .            # → dev.flint.deps-0.3.0.flintplugin
-flint plugin install dev.flint.deps-0.3.0.flintplugin
+flint plugin pack .            # → dev.flint.deps-0.3.2.flintplugin
+flint plugin install dev.flint.deps-0.3.2.flintplugin
 ```
 
 ## 发布
