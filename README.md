@@ -7,6 +7,7 @@
 - **复制**：点行复制该包的升级命令（`brew upgrade xz` / `npm install -g foo@latest` / `pip3 install -U foo`），「复制全部命令」把整页拼成多行脚本。
 - **不替你升级**：插件只复制命令。升级是不可逆的，不该因为权限提示被允许过一次就悄悄执行。
 - **删除（二次确认）**：行的次要动作「删除」只把要执行的命令写到状态栏，不运行任何东西；再点一次行上的「确认卸载」（或状态栏的「确认卸载 x」）才会执行。删除后该行消失，缓存作废，下次打开窗口提示重新检查。
+- **缓存（同一个窗口的第二个模式）**：筛选条最前面的「可升级 / 缓存」两个 chip 切换模式。缓存模式每个包管理器一行，显示缓存目录占用的空间；「清理」同样是二次确认，只删缓存与旧版本，不动已安装的包。
 
 ## 权限
 
@@ -15,7 +16,21 @@
 | `ui.window` | 自己的窗口 |
 | `shell.exec` | 检查用 `brew outdated` / `npm outdated -g` / `pip3 list --outdated`；删除用 `brew uninstall` / `npm uninstall -g` / `pip3 uninstall -y`。首次会询问，选「始终允许」只问一次 |
 | `clipboard.write` | 复制升级命令 |
-| `storage.kv` | 保存上次检查结果（`deps-last`），重启后不用重新扫描 |
+| `storage.kv` | 保存上次检查与缓存测量结果（`deps-last` / `cache-last`），重启后不用重新扫描 |
+
+## 缓存做什么
+
+| 管理器 | 目录从哪来（只读） | 大小怎么量 | 清理命令 |
+| --- | --- | --- | --- |
+| brew | `brew --cache` | `du -sk` | `brew cleanup` |
+| npm | `npm config get cache` | `du -sk` | `npm cache clean --force` |
+| pip | `pip3 cache dir` | `du -sk` | `pip3 cache purge` |
+
+- **两步**：先并行问三个目录，再并行量三份大小（`du` 走磁盘，三份一起量只付一次时间）。
+- **Windows 没有 `du`**：改用一次 PowerShell 的 `Get-ChildItem -Recurse | Measure-Object`；量不到就显示「大小未知」，清理命令照常可用。
+- **确认文案带目录**：「再点一次「确认清理」运行：`brew cleanup`（`~/Library/Caches/Homebrew`，只删缓存与旧版本，已装包不动）」。清理只删缓存，不卸载任何包。
+- **清理后不假装重新测量**：行会变成「刚刚清理 · 点「重新检查」重新测量」，因为再跑一次 `du` 会和清理本身抢同一段时间预算。
+- **两个模式互不覆盖**：可升级结果存 `deps-last`，缓存结果存 `cache-last`。
 
 ## 删除做什么
 
@@ -42,7 +57,7 @@
 | macOS | `/opt/homebrew/bin/brew` → `/usr/local/bin/brew` → `brew` | 同左（`npm`） | `pip3`（Homebrew → `/usr/local` → `/usr/bin` → PATH） |
 | Windows | 未安装时显示「brew 未安装」 | `npm` | `pip3` |
 
-程序按候选路径依次尝试：宿主在弹提示前就会拒绝不存在的程序，所以试错没有权限成本。`npm outdated` 和 `pip list --outdated` 在**找到**可升级包时退出码是 1，插件按输出而不是退出码判断成功。三个 JSON 解析器各有固定输出样例的单元测试；删除命令（含 cask 区分与 `-y`）也有单元测试。
+程序按候选路径依次尝试：宿主在弹提示前就会拒绝不存在的程序，所以试错没有权限成本。`npm outdated` 和 `pip list --outdated` 在**找到**可升级包时退出码是 1，插件按输出而不是退出码判断成功。三个 JSON 解析器各有固定输出样例的单元测试；删除命令（含 cask 区分与 `-y`）、缓存命令、`du` 与 PowerShell 两种大小输出、模式切换也有单元测试。
 
 ## 构建
 
@@ -50,8 +65,8 @@
 cargo test
 cargo build --release
 cp target/release/flint-plugin-deps .
-flint plugin pack .            # → dev.flint.deps-0.2.0.flintplugin
-flint plugin install dev.flint.deps-0.2.0.flintplugin
+flint plugin pack .            # → dev.flint.deps-0.3.0.flintplugin
+flint plugin install dev.flint.deps-0.3.0.flintplugin
 ```
 
 ## 发布

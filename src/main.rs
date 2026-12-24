@@ -28,6 +28,16 @@
 //! row, or on the status line) runs it. The host's standing "always allow" for
 //! `shell.exec` - granted for the read-only scan - does not count as an answer
 //! to that question, which is why the confirmation lives here.
+//!
+//! # Caches are the second mode
+//!
+//! The same three managers leave old versions and downloads behind, so the
+//! window has a second mode rather than a second plugin: one chip switches
+//! between "what can be upgraded" and "what can be cleaned". Measuring is
+//! read-only (`brew --cache` + `du -sk`, `npm config get cache` + `du -sk`,
+//! `pip3 cache dir` + `du -sk`); cleaning runs only after the same second
+//! click an uninstall uses, and the commands only remove caches, never
+//! installed packages.
 
 use std::io::{Read, Write};
 use std::time::Instant;
@@ -208,6 +218,34 @@ impl Manager {
             Manager::Pip => "pip3",
         }
     }
+
+    /// The read-only command that prints where this manager keeps its cache.
+    fn cache_dir_args(self) -> &'static [&'static str] {
+        match self {
+            Manager::Brew => &["--cache"],
+            Manager::Npm => &["config", "get", "cache"],
+            Manager::Pip => &["cache", "dir"],
+        }
+    }
+
+    /// The argv that empties this manager's cache.
+    ///
+    /// None of these touch installed packages: `brew cleanup` removes old
+    /// versions and downloaded files, `npm cache clean` the tarball cache,
+    /// `pip3 cache purge` the wheel cache. npm 7+ refuses `cache clean`
+    /// without `--force`, which is why it is there.
+    fn clean_args(self) -> Vec<String> {
+        let args: Vec<&str> = match self {
+            Manager::Brew => vec!["cleanup"],
+            Manager::Npm => vec!["cache", "clean", "--force"],
+            Manager::Pip => vec!["cache", "purge"],
+        };
+        args.into_iter().map(str::to_string).collect()
+    }
+
+    fn clean_text(self) -> String {
+        format!("{} {}", self.program_name(), self.clean_args().join(" "))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -267,6 +305,56 @@ struct Cache {
     summary: String,
 }
 
+/// Which half of the window is showing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Mode {
+    /// What can be upgraded (the original job).
+    #[default]
+    Updates,
+    /// What can be cleaned: one row per manager's cache directory.
+    Caches,
+}
+
+/// One manager's cache directory, as the last measurement found it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct ManagerCache {
+    manager: Manager,
+    dir: String,
+    /// Bytes on disk. `None` when the size could not be measured (no `du` on
+    /// Windows, or a path the size command refused).
+    #[serde(default)]
+    bytes: Option<u64>,
+    /// Set after a successful clean: the size on screen is stale until the
+    /// next measurement, and the row says so instead of pretending.
+    #[serde(default)]
+    cleaned: bool,
+}
+
+impl ManagerCache {
+    fn subtitle(&self) -> String {
+        if self.cleaned {
+            return "刚刚清理 · 点「重新检查」重新测量".to_string();
+        }
+        match self.bytes {
+            Some(bytes) => human_bytes(bytes),
+            None => "大小未知".to_string(),
+        }
+    }
+
+    fn title(&self) -> String {
+        format!("{} 缓存", self.manager.label())
+    }
+}
+
+/// The last cache measurement, kept under its own key so a cache scan does not
+/// overwrite the upgrade list (or the other way round).
+#[derive(Debug, Serialize, Deserialize)]
+struct CacheReport {
+    caches: Vec<ManagerCache>,
+    notes: Vec<String>,
+    summary: String,
+}
+
 #[derive(Debug, Default)]
 struct App {
     pkgs: Vec<Pkg>,
@@ -276,15 +364,22 @@ struct App {
     query: String,
     /// The active manager filter: empty means all.
     filter: String,
+    mode: Mode,
+    caches: Vec<ManagerCache>,
+    cache_notes: Vec<String>,
     status: Option<String>,
     scanned_at: Option<Instant>,
     window: Option<u64>,
     /// The row whose uninstall is waiting for the second click. The first
     /// click only names the command on the status line.
     pending_uninstall: Option<u64>,
+    /// The cache row waiting for its second click, same rule.
+    pending_cleanup: Option<u64>,
     /// Any scan has finished this process: opening the window may now show
     /// cached rows instead of an empty page.
     scanned: bool,
+    /// A cache measurement has finished this process, for the same reason.
+    caches_scanned: bool,
 }
 
 impl App {
@@ -301,6 +396,8 @@ impl App {
             "outdated",
             "deps",
             "upgrade",
+            "缓存",
+            "cache",
         ];
         if !ALIASES
             .iter()
@@ -329,11 +426,18 @@ impl App {
         self.query.clear();
         self.window = None;
         self.pending_uninstall = None;
+        self.pending_cleanup = None;
+        // Always open on the upgrade list: that is the job the plugin is
+        // named after, and the cache mode is one chip away.
+        self.mode = Mode::Updates;
         let cached = if self.scanned {
             None
         } else {
             self.load_cache(reader, writer)
         };
+        if !self.caches_scanned {
+            self.load_caches(reader, writer);
+        }
         self.status = Some(match cached {
             Some(summary) => format!("上次检查：{summary} · 点「重新检查」刷新"),
             None if self.scanned => "上次检查的结果 · 点「重新检查」刷新".to_string(),
@@ -380,6 +484,7 @@ impl App {
                 self.window = None;
                 self.status = None;
                 self.pending_uninstall = None;
+                self.pending_cleanup = None;
             }
             // A refresh from the host (e.g. a clipboard change) has nothing
             // to add here; answering with the current view keeps the window.
@@ -399,13 +504,19 @@ impl App {
         match (item, action) {
             // The first-run row is one big target for the scan: the toolbar
             // chip sits at the end of a row of filters and is easy to miss.
-            (Some(_), "scan") => self.scan(reader, writer),
+            (Some(_), "scan") => self.scan_mode(reader, writer),
             (Some(id), "delete") => self.confirm_uninstall(id),
             (Some(id), "delete_confirm") => self.uninstall(reader, writer, id),
             (Some(id), "copy") => self.copy_command(reader, writer, id),
+            (Some(id), "copy_clean") => self.copy_clean_command(reader, writer, id),
+            (Some(id), "clean") => self.confirm_clean(id),
+            (Some(id), "clean_confirm") => self.clean(reader, writer, id),
             (Some(id), _) => self.copy_command(reader, writer, id),
-            (None, "scan") => self.scan(reader, writer),
-            (None, "copy_all") => self.copy_all(reader, writer),
+            (None, "scan") => self.scan_mode(reader, writer),
+            (None, "copy_all") => match self.mode {
+                Mode::Updates => self.copy_all(reader, writer),
+                Mode::Caches => self.copy_all_clean(reader, writer),
+            },
             (None, "delete_cancel") => {
                 self.pending_uninstall = None;
                 self.status = Some("已取消卸载".to_string());
@@ -415,17 +526,51 @@ impl App {
                     self.uninstall(reader, writer, id);
                 }
             }
+            (None, "clean_cancel") => {
+                self.pending_cleanup = None;
+                self.status = Some("已取消清理".to_string());
+            }
+            (None, "clean_confirm") => {
+                if let Some(id) = self.pending_cleanup {
+                    self.clean(reader, writer, id);
+                }
+            }
             (None, "notice") => {
                 self.status = None;
                 self.pending_uninstall = None;
+                self.pending_cleanup = None;
             }
             (None, other) if other.starts_with("filter:") => {
                 // The chip id carries the filter, so the view can be rebuilt
                 // without any extra per-chip state.
-                self.filter = other["filter:".len()..].to_string();
+                self.apply_filter(&other["filter:".len()..]);
                 self.status = None;
             }
             _ => {}
+        }
+    }
+
+    /// The two mode chips and the manager chips share one filter row, so the
+    /// id says which kind it is. Manager filters only mean something in the
+    /// upgrade mode.
+    fn apply_filter(&mut self, value: &str) {
+        match value {
+            "updates" => {
+                self.mode = Mode::Updates;
+                self.filter.clear();
+            }
+            "caches" => {
+                self.mode = Mode::Caches;
+                self.filter.clear();
+            }
+            manager => self.filter = manager.to_string(),
+        }
+    }
+
+    fn scan_mode(&mut self, reader: &mut impl Read, writer: &mut impl Write) {
+        match self.mode {
+            Mode::Updates => self.scan(reader, writer),
+            Mode::Caches => self.scan_caches(reader, writer),
         }
     }
 
@@ -503,13 +648,97 @@ impl App {
         self.status = Some(self.summary());
         // Keep the result for the next open (including after a restart): the
         // scan is a network query and cannot run inside open_window's budget.
-        self.save_cache(reader, writer);
+        self.save_check(reader, writer);
     }
 
-    /// Write the current rows to `storage.kv`. A failure here is silent: the
-    /// rows are already on screen, and the next open just shows the
-    /// invitation again.
-    fn save_cache(&self, reader: &mut impl Read, writer: &mut impl Write) {
+    /// Measure what each manager's cache takes on disk.
+    ///
+    /// Two rounds, each parallel: the manager prints where its cache lives
+    /// (read-only), then the size is measured on that directory. The second
+    /// round is what costs time - `du` walks the tree - so it must not be
+    /// mixed with the first.
+    fn scan_caches(&mut self, reader: &mut impl Read, writer: &mut impl Write) {
+        let mut notes = Vec::new();
+        let mut dirs: Vec<(Manager, &'static str)> = Vec::new();
+        for manager in [Manager::Brew, Manager::Npm, Manager::Pip] {
+            match resolve(manager.programs()) {
+                Some(program) => dirs.push((manager, program)),
+                None => notes.push(format!("{} 未安装", manager.label())),
+            }
+        }
+        let calls: Vec<(&str, Value)> = dirs
+            .iter()
+            .map(|(manager, program)| {
+                (
+                    "shell.exec",
+                    json!({ "program": program, "args": manager.cache_dir_args() }),
+                )
+            })
+            .collect();
+        let replies = ask_host_many(reader, writer, &calls);
+
+        let mut found: Vec<(Manager, String)> = Vec::new();
+        for ((manager, _), reply) in dirs.iter().zip(&replies) {
+            match reply {
+                Ok(answer) => match stdout_of(answer) {
+                    Ok(stdout) => {
+                        let dir = stdout.trim().to_string();
+                        if dir.is_empty() {
+                            notes.push(format!("{}：没有报告缓存目录", manager.label()));
+                        } else {
+                            found.push((*manager, dir));
+                        }
+                    }
+                    Err(note) => notes.push(format!("{}：{note}", manager.label())),
+                },
+                Err(error) => notes.push(format!("{}：{error}", manager.label())),
+            }
+        }
+
+        // Sizes in one batch: a 2 GB cache takes `du` a few seconds, and the
+        // three managers should pay that time once, not three times.
+        let size_calls: Vec<(&str, Value)> = found
+            .iter()
+            .map(|(_, dir)| {
+                let (program, args) = size_command(dir);
+                ("shell.exec", json!({ "program": program, "args": args }))
+            })
+            .collect();
+        let size_replies = ask_host_many(reader, writer, &size_calls);
+
+        let mut caches = Vec::new();
+        for ((manager, dir), reply) in found.iter().zip(&size_replies) {
+            let bytes = match reply {
+                Ok(answer) => match stdout_of(answer) {
+                    Ok(stdout) => parse_size(stdout),
+                    Err(note) => {
+                        notes.push(format!("{}：{note}", manager.label()));
+                        None
+                    }
+                },
+                Err(error) => {
+                    notes.push(format!("{}：{error}", manager.label()));
+                    None
+                }
+            };
+            caches.push(ManagerCache {
+                manager: *manager,
+                dir: dir.clone(),
+                bytes,
+                cleaned: false,
+            });
+        }
+        self.caches = caches;
+        self.cache_notes = notes;
+        self.caches_scanned = true;
+        self.status = Some(self.cache_summary());
+        self.save_report(reader, writer);
+    }
+
+    /// Write the current upgrade rows to `storage.kv`. A failure here is
+    /// silent: the rows are already on screen, and the next open just shows
+    /// the invitation again.
+    fn save_check(&self, reader: &mut impl Read, writer: &mut impl Write) {
         let cache = Cache {
             pkgs: self.pkgs.clone(),
             notes: self.notes.clone(),
@@ -523,6 +752,62 @@ impl App {
                 json!({ "op": "set", "key": "deps-last", "value": value }),
             );
         }
+    }
+
+    /// The cache measurement lives under its own key: a cache scan must not
+    /// overwrite the upgrade list, and the other way round.
+    fn save_report(&self, reader: &mut impl Read, writer: &mut impl Write) {
+        let report = CacheReport {
+            caches: self.caches.clone(),
+            notes: self.cache_notes.clone(),
+            summary: self.cache_summary(),
+        };
+        if let Ok(value) = serde_json::to_value(&report) {
+            let _ = ask_host(
+                reader,
+                writer,
+                "storage.kv",
+                json!({ "op": "set", "key": "cache-last", "value": value }),
+            );
+        }
+    }
+
+    fn cache_summary(&self) -> String {
+        let known: Vec<&ManagerCache> = self
+            .caches
+            .iter()
+            .filter(|cache| cache.bytes.is_some())
+            .collect();
+        let mut summary = if known.is_empty() {
+            format!("{} 个缓存 · 大小未知", self.caches.len())
+        } else {
+            let total: u64 = known.iter().filter_map(|cache| cache.bytes).sum();
+            let parts: Vec<String> = self
+                .caches
+                .iter()
+                .map(|cache| {
+                    format!(
+                        "{} {}",
+                        cache.manager.label(),
+                        match cache.bytes {
+                            Some(bytes) => human_bytes(bytes),
+                            None => "未知".to_string(),
+                        }
+                    )
+                })
+                .collect();
+            format!(
+                "{} 个缓存 · 共 {}（{}）",
+                self.caches.len(),
+                human_bytes(total),
+                parts.join(" · ")
+            )
+        };
+        if !self.cache_notes.is_empty() {
+            summary.push('；');
+            summary.push_str(&self.cache_notes.join("；"));
+        }
+        summary
     }
 
     fn summary(&self) -> String {
@@ -560,6 +845,32 @@ impl App {
         self.notes = cache.notes;
         self.scanned = true;
         Some(cache.summary)
+    }
+
+    /// The last cache measurement, if there is one. Nothing is returned: the
+    /// rows are the result, and the chip count already says how many there are.
+    fn load_caches(&mut self, reader: &mut impl Read, writer: &mut impl Write) {
+        let reply = ask_host(
+            reader,
+            writer,
+            "storage.kv",
+            json!({ "op": "get", "key": "cache-last" }),
+        );
+        let Ok(reply) = reply else {
+            return;
+        };
+        let Some(value) = reply.get("value") else {
+            return;
+        };
+        if value.is_null() {
+            return;
+        }
+        let Ok(report) = serde_json::from_value::<CacheReport>(value.clone()) else {
+            return;
+        };
+        self.caches = report.caches;
+        self.cache_notes = report.notes;
+        self.caches_scanned = true;
     }
 
     fn count(&self, manager: Manager) -> usize {
@@ -619,7 +930,7 @@ impl App {
                     // package may have taken dependencies with it, and a list
                     // that quietly shrinks by one would claim a scan it never
                     // did.
-                    self.drop_cache(reader, writer);
+                    self.drop_check(reader, writer);
                     self.status = Some(format!(
                         "已卸载 {} · 其余包的记录来自上次检查，点「重新检查」刷新",
                         pkg.name
@@ -640,7 +951,7 @@ impl App {
 
     /// Forget the last scan, so the next open asks for a fresh check instead
     /// of showing rows the removal may have changed.
-    fn drop_cache(&self, reader: &mut impl Read, writer: &mut impl Write) {
+    fn drop_check(&self, reader: &mut impl Read, writer: &mut impl Write) {
         let _ = ask_host(
             reader,
             writer,
@@ -683,52 +994,148 @@ impl App {
         }
     }
 
+    fn copy_all_clean(&mut self, reader: &mut impl Read, writer: &mut impl Write) {
+        if self.caches.is_empty() {
+            self.status = Some("还没有测量过缓存".to_string());
+            return;
+        }
+        let text = self
+            .caches
+            .iter()
+            .map(|cache| cache.manager.clean_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        match ask_host(reader, writer, "clipboard.write", json!({ "text": text })) {
+            Ok(_) => self.status = Some(format!("已复制 {} 条清理命令", self.caches.len())),
+            Err(error) => self.status = Some(format!("复制失败：{error}")),
+        }
+    }
+
+    fn copy_clean_command(&mut self, reader: &mut impl Read, writer: &mut impl Write, id: u64) {
+        let Some(cache) = self
+            .caches
+            .iter()
+            .find(|cache| cache_row_id(cache.manager) == id)
+        else {
+            self.status = Some("这条记录已经过期，点「重新检查」".to_string());
+            return;
+        };
+        let command = cache.manager.clean_text();
+        match ask_host(
+            reader,
+            writer,
+            "clipboard.write",
+            json!({ "text": command }),
+        ) {
+            Ok(_) => self.status = Some(format!("已复制：{command}")),
+            Err(error) => self.status = Some(format!("复制失败：{error}")),
+        }
+    }
+
+    /// First click on 清理: name the exact command and the directory, run
+    /// nothing.
+    fn confirm_clean(&mut self, id: u64) {
+        let Some(cache) = self
+            .caches
+            .iter()
+            .find(|cache| cache_row_id(cache.manager) == id)
+        else {
+            self.status = Some("这条记录已经过期，点「重新检查」".to_string());
+            return;
+        };
+        if resolve(cache.manager.programs()).is_none() {
+            self.pending_cleanup = None;
+            self.status = Some(format!("未找到 {}，无法清理", cache.manager.program_name()));
+            return;
+        }
+        self.pending_cleanup = Some(id);
+        self.status = Some(format!(
+            "再点一次「确认清理」运行：{}（{}，只删缓存与旧版本，已装包不动）",
+            cache.manager.clean_text(),
+            cache.dir
+        ));
+    }
+
+    /// Second click: run the cleanup and mark the row as stale instead of
+    /// inventing a new size. Measuring again would mean another `du` inside
+    /// the same event, and a cleanup can already use most of its budget.
+    fn clean(&mut self, reader: &mut impl Read, writer: &mut impl Write, id: u64) {
+        let Some(manager) = self
+            .caches
+            .iter()
+            .find(|cache| cache_row_id(cache.manager) == id)
+            .map(|cache| cache.manager)
+        else {
+            self.pending_cleanup = None;
+            self.status = Some("这条记录已经过期，点「重新检查」".to_string());
+            return;
+        };
+        self.pending_cleanup = None;
+        let args = manager.clean_args();
+        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+        let text = manager.clean_text();
+        let program = resolve(manager.programs()).unwrap_or(manager.program_name());
+        match exec(reader, writer, program, &argv) {
+            Ok(reply) => {
+                if reply
+                    .get("timed_out")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    self.status = Some(format!("{text}：超时（30 秒），点「重新检查」看结果"));
+                    return;
+                }
+                if reply.get("code").and_then(Value::as_i64).unwrap_or(0) == 0 {
+                    if let Some(cache) = self
+                        .caches
+                        .iter_mut()
+                        .find(|cache| cache_row_id(cache.manager) == id)
+                    {
+                        cache.cleaned = true;
+                    }
+                    self.save_report(reader, writer);
+                    self.status = Some(format!(
+                        "已清理 {} 缓存 · 点「重新检查」重新测量",
+                        manager.label()
+                    ));
+                } else {
+                    self.status = Some(format!("{} 没有成功：{}", text, failure_text(&reply)));
+                }
+            }
+            Err(error) => {
+                self.status = Some(format!("{text}：{error}"));
+            }
+        }
+    }
+
     fn build_view(&self) -> Value {
         let needle = self.query.trim().to_lowercase();
-        let filter = self.filter.as_str();
-        let mut items: Vec<Value> = self
-            .pkgs
-            .iter()
-            .filter(|pkg| filter.is_empty() || filter == pkg.manager.label())
-            .filter(|pkg| {
-                needle.is_empty()
-                    || pkg.name.to_lowercase().contains(&needle)
-                    || pkg.manager.label().contains(&needle)
-                    || pkg.current.contains(&needle)
-                    || pkg.latest.contains(&needle)
-            })
-            .take(100)
-            .map(|pkg| pkg_item(pkg, self.pending_uninstall == Some(row_id(pkg))))
-            .collect();
-        // Before the first check the list is empty and the only useful action
-        // is the scan. Make it a row, not just a chip at the end of the bar.
-        if !self.scanned {
-            items.insert(
-                0,
-                json!({
-                    "id": 1,
-                    "title": "检查可升级的包",
-                    "subtitle": "brew · npm · pip",
-                    "icon": { "kind": "symbol", "name": "package" },
-                    "actions": [
-                        { "id": "scan", "title": "检查", "kind": "custom", "primary": true },
-                        { "id": "scan", "title": "检查", "kind": "custom", "primary": false }
-                    ],
-                    "source": PLUGIN_ID
-                }),
-            );
-        }
+        let items = match self.mode {
+            Mode::Updates => self.update_items(&needle),
+            Mode::Caches => self.cache_items(&needle),
+        };
 
+        let scanned = match self.mode {
+            Mode::Updates => self.scanned,
+            Mode::Caches => self.caches_scanned,
+        };
         let mut actions = vec![json!({
             "id": "scan",
-            "title": if self.scanned { "重新检查" } else { "检查" },
+            "title": if scanned { "重新检查" } else { "检查" },
             "kind": "custom",
             "primary": false
         })];
-        if !self.pkgs.is_empty() {
+        let copyable = match self.mode {
+            Mode::Updates => !self.pkgs.is_empty(),
+            Mode::Caches => !self.caches.is_empty(),
+        };
+        if copyable {
             actions.push(json!({
                 "id": "copy_all",
-                "title": "复制全部命令",
+                "title": match self.mode {
+                    Mode::Updates => "复制全部命令",
+                    Mode::Caches => "复制全部清理命令",
+                },
                 "kind": "custom",
                 "primary": false
             }));
@@ -744,38 +1151,42 @@ impl App {
         // The second click lands on the row; the toolbar repeats it so the
         // answer is visible without hunting for the row (and so a filtered
         // list cannot hide the question entirely).
-        if let Some(id) = self.pending_uninstall {
-            let visible = items
-                .iter()
-                .any(|item| item.get("id").and_then(Value::as_u64) == Some(id));
-            if visible && let Some(pkg) = self.pkgs.iter().find(|pkg| row_id(pkg) == id) {
-                actions.push(json!({
-                    "id": "delete_confirm",
-                    "title": format!("确认卸载 {}", pkg.name),
-                    "kind": "custom",
-                    "primary": false
-                }));
-                actions.push(json!({
-                    "id": "delete_cancel",
-                    "title": "取消",
-                    "kind": "custom",
-                    "primary": false
-                }));
-            }
+        if self.mode == Mode::Updates
+            && let Some(id) = self.pending_uninstall
+            && let Some(pkg) = self.visible_pkg(&items, id)
+        {
+            actions.push(json!({
+                "id": "delete_confirm",
+                "title": format!("确认卸载 {}", pkg.name),
+                "kind": "custom",
+                "primary": false
+            }));
+            actions.push(json!({
+                "id": "delete_cancel",
+                "title": "取消",
+                "kind": "custom",
+                "primary": false
+            }));
+        }
+        if self.mode == Mode::Caches
+            && let Some(id) = self.pending_cleanup
+            && let Some(cache) = self.visible_cache(&items, id)
+        {
+            actions.push(json!({
+                "id": "clean_confirm",
+                "title": format!("确认清理 {} 缓存", cache.manager.label()),
+                "kind": "custom",
+                "primary": false
+            }));
+            actions.push(json!({
+                "id": "clean_cancel",
+                "title": "取消",
+                "kind": "custom",
+                "primary": false
+            }));
         }
 
-        // Empty filters ("全部 0 / brew 0 …") read as "nothing to upgrade"
-        // rather than "not checked yet", so they only appear after a scan.
-        let filters: Vec<Value> = if self.scanned {
-            vec![
-                json!({ "id": "filter:", "label": "全部", "selected": filter.is_empty(), "count": self.pkgs.len() }),
-                json!({ "id": "filter:brew", "label": "brew", "selected": filter == "brew", "count": self.count(Manager::Brew) }),
-                json!({ "id": "filter:npm", "label": "npm", "selected": filter == "npm", "count": self.count(Manager::Npm) }),
-                json!({ "id": "filter:pip", "label": "pip", "selected": filter == "pip", "count": self.count(Manager::Pip) }),
-            ]
-        } else {
-            Vec::new()
-        };
+        let filters = self.chips();
         json!({
             "List": {
                 "items": items,
@@ -784,6 +1195,142 @@ impl App {
             }
         })
     }
+
+    /// Rows of the upgrade list, plus the first-run invitation.
+    fn update_items(&self, needle: &str) -> Vec<Value> {
+        let filter = self.filter.as_str();
+        let mut items: Vec<Value> = self
+            .pkgs
+            .iter()
+            .filter(|pkg| filter.is_empty() || filter == pkg.manager.label())
+            .filter(|pkg| {
+                needle.is_empty()
+                    || pkg.name.to_lowercase().contains(needle)
+                    || pkg.manager.label().contains(needle)
+                    || pkg.current.contains(needle)
+                    || pkg.latest.contains(needle)
+            })
+            .take(100)
+            .map(|pkg| pkg_item(pkg, self.pending_uninstall == Some(row_id(pkg))))
+            .collect();
+        // Before the first check the list is empty and the only useful action
+        // is the scan. Make it a row, not just a chip at the end of the bar.
+        if !self.scanned {
+            items.insert(0, first_run("检查可升级的包", "brew · npm · pip"));
+        }
+        items
+    }
+
+    /// Rows of the cache list, one per manager that was measured.
+    fn cache_items(&self, needle: &str) -> Vec<Value> {
+        let mut items: Vec<Value> = self
+            .caches
+            .iter()
+            .filter(|cache| {
+                needle.is_empty()
+                    || cache.manager.label().contains(needle)
+                    || cache.dir.to_lowercase().contains(needle)
+            })
+            .map(|cache| {
+                cache_item(
+                    cache,
+                    self.pending_cleanup == Some(cache_row_id(cache.manager)),
+                )
+            })
+            .collect();
+        if !self.caches_scanned {
+            items.insert(0, first_run("测量缓存大小", "brew · npm · pip 的缓存目录"));
+        }
+        items
+    }
+
+    /// The filter row: the two mode chips always, the manager chips only in
+    /// the upgrade mode (a cache row has no manager filter worth having).
+    fn chips(&self) -> Vec<Value> {
+        let mut chips = vec![
+            json!({
+                "id": "filter:updates",
+                "label": "可升级",
+                "selected": self.mode == Mode::Updates,
+                "count": if self.scanned { Some(self.pkgs.len()) } else { None }
+            }),
+            json!({
+                "id": "filter:caches",
+                "label": "缓存",
+                "selected": self.mode == Mode::Caches,
+                "count": if self.caches_scanned { Some(self.caches.len()) } else { None }
+            }),
+        ];
+        // Empty manager chips ("全部 0 / brew 0 …") read as "nothing to
+        // upgrade" rather than "not checked yet", so they wait for a scan.
+        if self.mode == Mode::Updates && self.scanned {
+            let filter = self.filter.as_str();
+            chips.extend([
+                json!({ "id": "filter:", "label": "全部", "selected": filter.is_empty(), "count": self.pkgs.len() }),
+                json!({ "id": "filter:brew", "label": "brew", "selected": filter == "brew", "count": self.count(Manager::Brew) }),
+                json!({ "id": "filter:npm", "label": "npm", "selected": filter == "npm", "count": self.count(Manager::Npm) }),
+                json!({ "id": "filter:pip", "label": "pip", "selected": filter == "pip", "count": self.count(Manager::Pip) }),
+            ]);
+        }
+        chips
+    }
+
+    /// The package a pending uninstall belongs to, but only while its row is
+    /// on screen: a question about a row the filter hid is just confusing.
+    fn visible_pkg<'a>(&'a self, items: &[Value], id: u64) -> Option<&'a Pkg> {
+        let shown = items
+            .iter()
+            .any(|item| item.get("id").and_then(Value::as_u64) == Some(id));
+        shown.then(|| self.pkgs.iter().find(|pkg| row_id(pkg) == id))?
+    }
+
+    fn visible_cache<'a>(&'a self, items: &[Value], id: u64) -> Option<&'a ManagerCache> {
+        let shown = items
+            .iter()
+            .any(|item| item.get("id").and_then(Value::as_u64) == Some(id));
+        shown.then(|| {
+            self.caches
+                .iter()
+                .find(|cache| cache_row_id(cache.manager) == id)
+        })?
+    }
+}
+
+/// The first-run row: one big target for the scan, because the toolbar chip
+/// at the end of a row of filters is easy to miss.
+fn first_run(title: &str, subtitle: &str) -> Value {
+    json!({
+        "id": 1,
+        "title": title,
+        "subtitle": subtitle,
+        "icon": { "kind": "symbol", "name": "package" },
+        "actions": [
+            { "id": "scan", "title": "检查", "kind": "custom", "primary": true },
+            { "id": "scan", "title": "检查", "kind": "custom", "primary": false }
+        ],
+        "source": PLUGIN_ID
+    })
+}
+
+fn cache_item(cache: &ManagerCache, pending: bool) -> Value {
+    // Same two-step rule as the uninstall: the first click only asks.
+    let clean = if pending {
+        json!({ "id": "clean_confirm", "title": "确认清理", "kind": "custom", "primary": false })
+    } else {
+        json!({ "id": "clean", "title": "清理", "kind": "custom", "primary": false })
+    };
+    json!({
+        "id": cache_row_id(cache.manager),
+        "title": cache.title(),
+        "subtitle": cache.subtitle(),
+        "icon": { "kind": "symbol", "name": "trash" },
+        "actions": [
+            { "id": "copy_clean", "title": "复制命令", "kind": "custom", "primary": true },
+            { "id": "copy_clean", "title": "复制", "kind": "custom", "primary": false },
+            clean
+        ],
+        "source": PLUGIN_ID
+    })
 }
 
 fn pkg_item(pkg: &Pkg, pending: bool) -> Value {
@@ -817,6 +1364,15 @@ fn row_id(pkg: &Pkg) -> u64 {
     row_key(pkg.manager, &pkg.name)
 }
 
+/// One cache row per manager, so a click always lands on the same row.
+///
+/// The name is prefixed with a NUL, which no package name can contain: an npm
+/// package really is called `cache`, and it must not share an id with the
+/// cache row that points at npm's cache directory.
+fn cache_row_id(manager: Manager) -> u64 {
+    row_key(manager, "\0cache")
+}
+
 fn row_key(manager: Manager, name: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -843,20 +1399,78 @@ fn run_manager_from(
         .map_err(|error| format!("{}：{error}", manager.label()))
 }
 
-/// The program that will actually run: the first absolute candidate that
-/// exists, or the bare name when no absolute candidate is listed (Windows).
-/// `None` means no candidate is on this machine at all.
+/// The program that will actually run.
+///
+/// The absolute candidates exist because a Finder-launched app has no
+/// `/opt/homebrew/bin` on its PATH. On Windows those macOS paths never exist,
+/// and the managers are reached by their bare names on PATH, so the list's
+/// last entry is the answer there. On macOS, nothing found means nothing
+/// installed: falling back to `brew` would only produce a "not found" later.
 fn resolve(candidates: &[&'static str]) -> Option<&'static str> {
+    if let Some(found) = candidates.iter().copied().find(|program| {
+        let path = std::path::Path::new(program);
+        path.is_absolute() && path.is_file()
+    }) {
+        return Some(found);
+    }
     let has_absolute = candidates
         .iter()
         .any(|program| std::path::Path::new(program).is_absolute());
-    if !has_absolute {
+    if !has_absolute || cfg!(windows) {
         return candidates.last().copied();
     }
-    candidates
-        .iter()
-        .copied()
-        .find(|program| std::path::Path::new(program).is_file())
+    None
+}
+
+/// A size on disk in the shortest form that is still honest: "4.2 GB",
+/// "512 MB", "12 KB".
+fn human_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    let value = bytes as f64;
+    if value >= KB * KB * KB {
+        format!("{:.1} GB", value / (KB * KB * KB))
+    } else if value >= KB * KB {
+        format!("{:.0} MB", value / (KB * KB))
+    } else if value >= KB {
+        format!("{:.0} KB", value / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// `du -sk` prints "<KB>\t<path>"; PowerShell prints a bare byte count. One
+/// parser for both, because the shape is unambiguous: a second field means
+/// kilobytes.
+fn parse_size(text: &str) -> Option<u64> {
+    let mut parts = text.split_whitespace();
+    let value: u64 = parts.next()?.parse().ok()?;
+    Some(if parts.next().is_some() {
+        value * 1024
+    } else {
+        value
+    })
+}
+
+/// The command that measures a directory, as (program, argv).
+///
+/// `du -sk` is on every Mac. Windows has no `du`, so PowerShell walks the
+/// tree; it is slower but read-only and available on a clean install.
+fn size_command(dir: &str) -> (&'static str, Vec<String>) {
+    #[cfg(windows)]
+    {
+        let script = format!(
+            "(Get-ChildItem -LiteralPath '{}' -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object -Sum Length).Sum",
+            dir.replace('\'', "''")
+        );
+        (
+            "powershell",
+            vec!["-NoProfile".to_string(), "-Command".to_string(), script],
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        ("du", vec!["-sk".to_string(), dir.to_string()])
+    }
 }
 
 /// Whether a `shell.exec` error means "that path is not this program" rather
@@ -1327,6 +1941,92 @@ mod tests {
         } else if std::path::Path::new("/usr/local/bin/brew").is_file() {
             assert_eq!(resolved, Some("/usr/local/bin/brew"));
         }
+    }
+
+    #[test]
+    fn cache_commands_match_each_manager() {
+        assert_eq!(Manager::Brew.clean_args(), ["cleanup"]);
+        assert_eq!(Manager::Brew.clean_text(), "brew cleanup");
+        // npm 7+ refuses `cache clean` without --force.
+        assert_eq!(Manager::Npm.clean_args(), ["cache", "clean", "--force"]);
+        assert_eq!(Manager::Npm.clean_text(), "npm cache clean --force");
+        assert_eq!(Manager::Pip.clean_args(), ["cache", "purge"]);
+        assert_eq!(Manager::Pip.clean_text(), "pip3 cache purge");
+        assert_eq!(Manager::Brew.cache_dir_args(), ["--cache"]);
+        assert_eq!(Manager::Npm.cache_dir_args(), ["config", "get", "cache"]);
+        assert_eq!(Manager::Pip.cache_dir_args(), ["cache", "dir"]);
+    }
+
+    #[test]
+    fn human_bytes_keeps_one_decimal_for_gigabytes() {
+        assert_eq!(human_bytes(0), "0 B");
+        assert_eq!(human_bytes(999), "999 B");
+        assert_eq!(human_bytes(12 * 1024), "12 KB");
+        assert_eq!(human_bytes(512 * 1024 * 1024), "512 MB");
+        assert_eq!(
+            human_bytes(4 * 1024 * 1024 * 1024 + 300 * 1024 * 1024),
+            "4.3 GB"
+        );
+    }
+
+    #[test]
+    fn parse_size_reads_du_kilobytes_and_bare_bytes() {
+        // `du -sk` output, with the path after a tab.
+        assert_eq!(
+            parse_size("1234\t/opt/homebrew/Cellar\n"),
+            Some(1234 * 1024)
+        );
+        // PowerShell prints a bare byte count.
+        assert_eq!(parse_size("1234"), Some(1234));
+        assert_eq!(parse_size("  "), None);
+        assert_eq!(parse_size("not a number"), None);
+    }
+
+    #[test]
+    fn the_mode_chips_switch_mode_and_clear_the_manager_filter() {
+        let mut app = App::default();
+        app.apply_filter("brew");
+        assert_eq!(app.filter, "brew");
+        assert_eq!(app.mode, Mode::Updates);
+        app.apply_filter("caches");
+        assert_eq!(app.mode, Mode::Caches);
+        assert!(
+            app.filter.is_empty(),
+            "a manager filter is meaningless here"
+        );
+        app.apply_filter("pip");
+        assert_eq!(
+            app.mode,
+            Mode::Caches,
+            "a manager chip does not switch back"
+        );
+        assert_eq!(app.filter, "pip");
+        app.apply_filter("updates");
+        assert_eq!(app.mode, Mode::Updates);
+        assert!(app.filter.is_empty());
+    }
+
+    #[test]
+    fn cache_row_ids_are_stable_and_distinct() {
+        assert_eq!(cache_row_id(Manager::Brew), cache_row_id(Manager::Brew));
+        assert_ne!(cache_row_id(Manager::Brew), cache_row_id(Manager::Npm));
+        // A cache row and a package row never collide for the same name.
+        let pkg = Pkg::new(Manager::Brew, "cache".into(), "1".into(), "2".into(), false);
+        assert_ne!(cache_row_id(Manager::Brew), row_id(&pkg));
+    }
+
+    #[test]
+    fn a_cache_report_without_optional_fields_still_loads() {
+        let old = r#"{
+          "caches": [{"manager": "Brew", "dir": "/opt/homebrew/Cellar"}],
+          "notes": [],
+          "summary": "1 个缓存"
+        }"#;
+        let report: CacheReport = serde_json::from_str(old).unwrap();
+        assert_eq!(report.caches.len(), 1);
+        assert_eq!(report.caches[0].bytes, None);
+        assert!(!report.caches[0].cleaned);
+        assert_eq!(report.caches[0].subtitle(), "大小未知");
     }
 
     #[test]
