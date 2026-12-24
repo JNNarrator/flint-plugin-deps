@@ -1247,18 +1247,25 @@ impl App {
     /// The filter row: the two mode chips always, the manager chips only in
     /// the upgrade mode (a cache row has no manager filter worth having).
     fn chips(&self) -> Vec<Value> {
+        // `group: "mode"` asks the host to draw these on their own row, as a
+        // segmented control: switching one replaces the rows, so they are not
+        // filters, and sharing the chip row made that row change length from
+        // one mode to the other. A host that predates the field draws them
+        // inline, which is what 0.3.0 did.
         let mut chips = vec![
             json!({
                 "id": "filter:updates",
                 "label": "可升级",
                 "selected": self.mode == Mode::Updates,
-                "count": if self.scanned { Some(self.pkgs.len()) } else { None }
+                "count": if self.scanned { Some(self.pkgs.len()) } else { None },
+                "group": "mode"
             }),
             json!({
                 "id": "filter:caches",
                 "label": "缓存",
                 "selected": self.mode == Mode::Caches,
-                "count": if self.caches_scanned { Some(self.caches.len()) } else { None }
+                "count": if self.caches_scanned { Some(self.caches.len()) } else { None },
+                "group": "mode"
             }),
         ];
         // Empty manager chips ("全部 0 / brew 0 …") read as "nothing to
@@ -2004,6 +2011,17 @@ mod tests {
         app.apply_filter("updates");
         assert_eq!(app.mode, Mode::Updates);
         assert!(app.filter.is_empty());
+    }
+
+    #[test]
+    fn mode_chips_ask_for_their_own_row() {
+        // Without the group the host draws them among the filter chips, which
+        // is what made the bar change length between modes.
+        let chips = App::default().chips();
+        assert_eq!(chips.len(), 2);
+        for chip in &chips {
+            assert_eq!(chip["group"], "mode", "{chip}");
+        }
     }
 
     #[test]
