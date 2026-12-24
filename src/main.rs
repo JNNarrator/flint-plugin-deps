@@ -18,6 +18,16 @@
 //! `npm install -g foo@latest`, `pip3 install -U foo`) to paste into a
 //! terminal. A plugin that silently upgraded packages whenever a prompt had
 //! been answered once would be a plugin nobody can trust.
+//!
+//! # Uninstalls run, after a second click
+//!
+//! Deleting a package is the one thing that cannot be copied: `pip3
+//! uninstall foo` and `npm uninstall -g foo` prompt, so the paste would stall.
+//! It is a per-row action with its own confirmation: the first click only
+//! shows the exact command on the status line, and the second click (on the
+//! row, or on the status line) runs it. The host's standing "always allow" for
+//! `shell.exec` - granted for the read-only scan - does not count as an answer
+//! to that question, which is why the confirmation lives here.
 
 use std::io::{Read, Write};
 use std::time::Instant;
@@ -173,6 +183,31 @@ impl Manager {
             Manager::Pip => format!("pip3 install -U {name}"),
         }
     }
+
+    /// The command that removes a package: the program and its argv.
+    ///
+    /// `-y` keeps pip from asking; the host runs every command with stdin
+    /// closed, so an interactive prompt would sit until the 30 second timeout.
+    /// brew and npm remove a single package and leave dependents in place
+    /// (brew refuses outright when something depends on the formula).
+    fn uninstall(self, name: &str, cask: bool) -> Vec<String> {
+        let args: Vec<&str> = match self {
+            Manager::Brew if cask => vec!["uninstall", "--cask", name],
+            Manager::Brew => vec!["uninstall", name],
+            Manager::Npm => vec!["uninstall", "-g", name],
+            Manager::Pip => vec!["uninstall", "-y", name],
+        };
+        args.into_iter().map(str::to_string).collect()
+    }
+
+    /// The name a person would type for this manager.
+    fn program_name(self) -> &'static str {
+        match self {
+            Manager::Brew => "brew",
+            Manager::Npm => "npm",
+            Manager::Pip => "pip3",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -182,6 +217,44 @@ struct Pkg {
     current: String,
     latest: String,
     command: String,
+    /// Homebrew formulas and casks are both `Manager::Brew`, but they are
+    /// removed with different commands. Defaults to false so a cache written
+    /// before the field existed still loads.
+    #[serde(default)]
+    cask: bool,
+}
+
+impl Pkg {
+    fn new(manager: Manager, name: String, current: String, latest: String, cask: bool) -> Self {
+        Self {
+            command: manager.upgrade(&name, cask),
+            manager,
+            name,
+            current,
+            latest,
+            cask,
+        }
+    }
+
+    /// The exact command the uninstall runs, for the confirmation text.
+    fn uninstall_args(&self) -> Vec<String> {
+        self.manager.uninstall(&self.name, self.cask)
+    }
+
+    /// The exact command the uninstall runs, for the confirmation text. The
+    /// program is the resolved path (the first candidate that exists), so the
+    /// text names what actually runs, not what a terminal would find.
+    fn uninstall_text(&self) -> String {
+        format!("{} {}", self.program(), self.uninstall_args().join(" "))
+    }
+
+    /// The resolved program path for this package's manager, or the bare
+    /// name when no candidate exists (Windows).
+    fn program(&self) -> String {
+        resolve(self.manager.programs())
+            .unwrap_or(self.manager.program_name())
+            .to_string()
+    }
 }
 
 /// The last scan, kept in `storage.kv` so reopening the window (or restarting
@@ -206,6 +279,9 @@ struct App {
     status: Option<String>,
     scanned_at: Option<Instant>,
     window: Option<u64>,
+    /// The row whose uninstall is waiting for the second click. The first
+    /// click only names the command on the status line.
+    pending_uninstall: Option<u64>,
     /// Any scan has finished this process: opening the window may now show
     /// cached rows instead of an empty page.
     scanned: bool,
@@ -234,10 +310,7 @@ impl App {
         }
         let exact = ALIASES.iter().any(|alias| *alias == needle);
         let subtitle = if self.scanned {
-            format!(
-                "{} 个可升级 · 点开重新检查",
-                self.pkgs.len()
-            )
+            format!("{} 个可升级 · 点开重新检查", self.pkgs.len())
         } else {
             "检查 brew / npm / pip 的可升级包".to_string()
         };
@@ -255,6 +328,7 @@ impl App {
     fn open_window(&mut self, reader: &mut impl Read, writer: &mut impl Write) -> Value {
         self.query.clear();
         self.window = None;
+        self.pending_uninstall = None;
         let cached = if self.scanned {
             None
         } else {
@@ -305,6 +379,7 @@ impl App {
             "Close" => {
                 self.window = None;
                 self.status = None;
+                self.pending_uninstall = None;
             }
             // A refresh from the host (e.g. a clipboard change) has nothing
             // to add here; answering with the current view keeps the window.
@@ -325,11 +400,25 @@ impl App {
             // The first-run row is one big target for the scan: the toolbar
             // chip sits at the end of a row of filters and is easy to miss.
             (Some(_), "scan") => self.scan(reader, writer),
+            (Some(id), "delete") => self.confirm_uninstall(id),
+            (Some(id), "delete_confirm") => self.uninstall(reader, writer, id),
             (Some(id), "copy") => self.copy_command(reader, writer, id),
             (Some(id), _) => self.copy_command(reader, writer, id),
             (None, "scan") => self.scan(reader, writer),
             (None, "copy_all") => self.copy_all(reader, writer),
-            (None, "notice") => self.status = None,
+            (None, "delete_cancel") => {
+                self.pending_uninstall = None;
+                self.status = Some("已取消卸载".to_string());
+            }
+            (None, "delete_confirm") => {
+                if let Some(id) = self.pending_uninstall {
+                    self.uninstall(reader, writer, id);
+                }
+            }
+            (None, "notice") => {
+                self.status = None;
+                self.pending_uninstall = None;
+            }
             (None, other) if other.starts_with("filter:") => {
                 // The chip id carries the filter, so the view can be rebuilt
                 // without any extra per-chip state.
@@ -367,7 +456,10 @@ impl App {
         let mut pkgs = Vec::new();
         let mut notes = Vec::new();
         for manager in [Manager::Brew, Manager::Npm, Manager::Pip] {
-            let covered = batch.iter().filter(|(candidate, _)| *candidate == manager).count();
+            let covered = batch
+                .iter()
+                .filter(|(candidate, _)| *candidate == manager)
+                .count();
             let mut handled = false;
             for (index, (candidate, _program)) in batch.iter().enumerate() {
                 if *candidate != manager {
@@ -387,7 +479,7 @@ impl App {
                         handled = true;
                         break;
                     }
-                    Err(error) if error.contains("was not found") => continue,
+                    Err(error) if is_missing(error) => continue,
                     Err(error) => {
                         notes.push(format!("{}：{error}", manager.label()));
                         handled = true;
@@ -408,6 +500,32 @@ impl App {
         self.notes = notes;
         self.scanned = true;
         self.scanned_at = Some(Instant::now());
+        self.status = Some(self.summary());
+        // Keep the result for the next open (including after a restart): the
+        // scan is a network query and cannot run inside open_window's budget.
+        self.save_cache(reader, writer);
+    }
+
+    /// Write the current rows to `storage.kv`. A failure here is silent: the
+    /// rows are already on screen, and the next open just shows the
+    /// invitation again.
+    fn save_cache(&self, reader: &mut impl Read, writer: &mut impl Write) {
+        let cache = Cache {
+            pkgs: self.pkgs.clone(),
+            notes: self.notes.clone(),
+            summary: self.summary(),
+        };
+        if let Ok(value) = serde_json::to_value(&cache) {
+            let _ = ask_host(
+                reader,
+                writer,
+                "storage.kv",
+                json!({ "op": "set", "key": "deps-last", "value": value }),
+            );
+        }
+    }
+
+    fn summary(&self) -> String {
         let mut summary = format!(
             "{} 个可升级（brew {} · npm {} · pip {}）",
             self.pkgs.len(),
@@ -419,22 +537,7 @@ impl App {
             summary.push('；');
             summary.push_str(&self.notes.join("；"));
         }
-        self.status = Some(summary.clone());
-        // Keep the result for the next open (including after a restart): the
-        // scan is a network query and cannot run inside open_window's budget.
-        let cache = Cache {
-            pkgs: self.pkgs.clone(),
-            notes: self.notes.clone(),
-            summary,
-        };
-        if let Ok(value) = serde_json::to_value(&cache) {
-            let _ = ask_host(
-                reader,
-                writer,
-                "storage.kv",
-                json!({ "op": "set", "key": "deps-last", "value": value }),
-            );
-        }
+        summary
     }
 
     /// The last scan, if this plugin has one. Returns its summary so the
@@ -460,7 +563,90 @@ impl App {
     }
 
     fn count(&self, manager: Manager) -> usize {
-        self.pkgs.iter().filter(|pkg| pkg.manager == manager).count()
+        self.pkgs
+            .iter()
+            .filter(|pkg| pkg.manager == manager)
+            .count()
+    }
+
+    /// First click on 删除: name the exact command, run nothing.
+    fn confirm_uninstall(&mut self, id: u64) {
+        let Some(pkg) = self.pkgs.iter().find(|pkg| row_id(pkg) == id) else {
+            self.status = Some("这条记录已经过期，点「重新检查」".to_string());
+            return;
+        };
+        // Refuse before asking when the manager is not installed at all; a
+        // question whose answer cannot run is just noise.
+        if resolve(pkg.manager.programs()).is_none() {
+            self.pending_uninstall = None;
+            self.status = Some(format!("未找到 {}，无法卸载", pkg.manager.program_name()));
+            return;
+        }
+        let text = pkg.uninstall_text();
+        self.pending_uninstall = Some(id);
+        self.status = Some(format!(
+            "再点一次「确认卸载」运行：{text}（只删这一个包，依赖它的包会保留）"
+        ));
+    }
+
+    /// Second click: run the removal and drop the row. The scan itself is not
+    /// repeated - a second network round trip would spend the event's whole
+    /// budget - so the remaining rows are what the last check found.
+    fn uninstall(&mut self, reader: &mut impl Read, writer: &mut impl Write, id: u64) {
+        let Some(pkg) = self.pkgs.iter().find(|pkg| row_id(pkg) == id).cloned() else {
+            self.pending_uninstall = None;
+            self.status = Some("这条记录已经过期，点「重新检查」".to_string());
+            return;
+        };
+        self.pending_uninstall = None;
+        let args = pkg.uninstall_args();
+        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+        let text = pkg.uninstall_text();
+        match exec(reader, writer, &pkg.program(), &argv) {
+            Ok(reply) => {
+                if reply
+                    .get("timed_out")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    self.status =
+                        Some(format!("{text}：超时（30 秒），点「重新检查」看是否已卸载"));
+                    return;
+                }
+                if reply.get("code").and_then(Value::as_i64).unwrap_or(0) == 0 {
+                    self.pkgs.retain(|candidate| row_id(candidate) != id);
+                    // The saved result is dropped, not patched: the removed
+                    // package may have taken dependencies with it, and a list
+                    // that quietly shrinks by one would claim a scan it never
+                    // did.
+                    self.drop_cache(reader, writer);
+                    self.status = Some(format!(
+                        "已卸载 {} · 其余包的记录来自上次检查，点「重新检查」刷新",
+                        pkg.name
+                    ));
+                } else {
+                    self.status = Some(format!(
+                        "{} 没有成功，包可能仍在：{}",
+                        text,
+                        failure_text(&reply)
+                    ));
+                }
+            }
+            Err(error) => {
+                self.status = Some(format!("{text}：{error}"));
+            }
+        }
+    }
+
+    /// Forget the last scan, so the next open asks for a fresh check instead
+    /// of showing rows the removal may have changed.
+    fn drop_cache(&self, reader: &mut impl Read, writer: &mut impl Write) {
+        let _ = ask_host(
+            reader,
+            writer,
+            "storage.kv",
+            json!({ "op": "set", "key": "deps-last", "value": Value::Null }),
+        );
     }
 
     fn copy_command(&mut self, reader: &mut impl Read, writer: &mut impl Write, id: u64) {
@@ -469,7 +655,12 @@ impl App {
             return;
         };
         let command = pkg.command.clone();
-        match ask_host(reader, writer, "clipboard.write", json!({ "text": command })) {
+        match ask_host(
+            reader,
+            writer,
+            "clipboard.write",
+            json!({ "text": command }),
+        ) {
             Ok(_) => self.status = Some(format!("已复制：{command}")),
             Err(error) => self.status = Some(format!("复制失败：{error}")),
         }
@@ -507,7 +698,7 @@ impl App {
                     || pkg.latest.contains(&needle)
             })
             .take(100)
-            .map(pkg_item)
+            .map(|pkg| pkg_item(pkg, self.pending_uninstall == Some(row_id(pkg))))
             .collect();
         // Before the first check the list is empty and the only useful action
         // is the scan. Make it a row, not just a chip at the end of the bar.
@@ -550,6 +741,28 @@ impl App {
                 "primary": false
             }));
         }
+        // The second click lands on the row; the toolbar repeats it so the
+        // answer is visible without hunting for the row (and so a filtered
+        // list cannot hide the question entirely).
+        if let Some(id) = self.pending_uninstall {
+            let visible = items
+                .iter()
+                .any(|item| item.get("id").and_then(Value::as_u64) == Some(id));
+            if visible && let Some(pkg) = self.pkgs.iter().find(|pkg| row_id(pkg) == id) {
+                actions.push(json!({
+                    "id": "delete_confirm",
+                    "title": format!("确认卸载 {}", pkg.name),
+                    "kind": "custom",
+                    "primary": false
+                }));
+                actions.push(json!({
+                    "id": "delete_cancel",
+                    "title": "取消",
+                    "kind": "custom",
+                    "primary": false
+                }));
+            }
+        }
 
         // Empty filters ("全部 0 / brew 0 …") read as "nothing to upgrade"
         // rather than "not checked yet", so they only appear after a scan.
@@ -573,7 +786,15 @@ impl App {
     }
 }
 
-fn pkg_item(pkg: &Pkg) -> Value {
+fn pkg_item(pkg: &Pkg, pending: bool) -> Value {
+    // The first click asks; the second runs. A row that has been asked shows
+    // the confirming label so the action is not mistaken for a repeat of the
+    // question.
+    let delete = if pending {
+        json!({ "id": "delete_confirm", "title": "确认卸载", "kind": "custom", "primary": false })
+    } else {
+        json!({ "id": "delete", "title": "删除", "kind": "custom", "primary": false })
+    };
     json!({
         "id": row_id(pkg),
         "title": pkg.name,
@@ -582,7 +803,8 @@ fn pkg_item(pkg: &Pkg) -> Value {
         "icon": { "kind": "symbol", "name": "package" },
         "actions": [
             { "id": "copy", "title": "复制命令", "kind": "custom", "primary": true },
-            { "id": "copy", "title": "复制", "kind": "custom", "primary": false }
+            { "id": "copy", "title": "复制", "kind": "custom", "primary": false },
+            delete
         ],
         "source": PLUGIN_ID
     })
@@ -592,10 +814,14 @@ fn pkg_item(pkg: &Pkg) -> Value {
 /// a package is identified by manager + name; a hash keeps it stable across
 /// rescans so a click cannot land on a different package after a refresh.
 fn row_id(pkg: &Pkg) -> u64 {
+    row_key(pkg.manager, &pkg.name)
+}
+
+fn row_key(manager: Manager, name: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    pkg.manager.label().hash(&mut hasher);
-    pkg.name.hash(&mut hasher);
+    manager.label().hash(&mut hasher);
+    name.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -611,40 +837,101 @@ fn run_manager_from(
     reader: &mut impl Read,
     writer: &mut impl Write,
 ) -> Result<Vec<Pkg>, String> {
-    let mut last = String::new();
-    for program in &manager.programs()[skip..] {
-        match shell(reader, writer, program, manager.args()) {
-            Ok(stdout) => {
-                return manager
-                    .parse(&stdout)
-                    .map_err(|error| format!("{}：{error}", manager.label()));
-            }
-            // The host refuses a missing program before it prompts, so trying
-            // the next candidate costs nothing and covers Homebrew on both
-            // architectures plus a bare name on PATH.
-            Err(error) if error.contains("was not found") => last = error,
-            Err(error) => return Err(format!("{}：{error}", manager.label())),
-        }
-    }
-    Err(format!("{} 未安装（{}）", manager.label(), last))
+    let stdout = exec_where(reader, writer, &manager.programs()[skip..], manager.args())?;
+    manager
+        .parse(stdout_of(&stdout)?)
+        .map_err(|error| format!("{}：{error}", manager.label()))
 }
 
-/// Run one read-only command. Exit codes are deliberately not treated as
-/// failure: `npm outdated` and `pip list --outdated` exit 1 when they *find*
-/// something, which is the normal answer here.
-fn shell(
+/// The program that will actually run: the first absolute candidate that
+/// exists, or the bare name when no absolute candidate is listed (Windows).
+/// `None` means no candidate is on this machine at all.
+fn resolve(candidates: &[&'static str]) -> Option<&'static str> {
+    let has_absolute = candidates
+        .iter()
+        .any(|program| std::path::Path::new(program).is_absolute());
+    if !has_absolute {
+        return candidates.last().copied();
+    }
+    candidates
+        .iter()
+        .copied()
+        .find(|program| std::path::Path::new(program).is_file())
+}
+
+/// Whether a `shell.exec` error means "that path is not this program" rather
+/// than "the command failed". The host refuses a missing program before it
+/// prompts, so trying the next candidate costs nothing.
+fn is_missing(error: &str) -> bool {
+    error.contains("was not found")
+}
+
+/// Run the first of `candidates` that the host can find, and return its
+/// answer.
+///
+/// The candidates are absolute paths first and the bare name last (see
+/// `Manager::programs`): a Finder-launched app has no `/opt/homebrew/bin` on
+/// its PATH, so the bare name alone would miss Homebrew on most Macs. The
+/// returned reply is the raw `shell.exec` answer, because the callers differ
+/// on what a non-zero exit means - `npm outdated` exits 1 when it *finds*
+/// something, while an uninstall that exits 1 did not remove anything.
+fn exec_where(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    candidates: &[&'static str],
+    args: &[&str],
+) -> Result<Value, String> {
+    let mut last = String::new();
+    for program in candidates {
+        match exec(reader, writer, program, args) {
+            Ok(reply) => return Ok(reply),
+            Err(error) if is_missing(&error) => last = error,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(format!(
+        "未找到 {}（{}）",
+        candidates.first().copied().unwrap_or(""),
+        last
+    ))
+}
+
+fn exec(
     reader: &mut impl Read,
     writer: &mut impl Write,
     program: &str,
     args: &[&str],
-) -> Result<String, String> {
-    let reply = ask_host(
+) -> Result<Value, String> {
+    ask_host(
         reader,
         writer,
         "shell.exec",
         json!({ "program": program, "args": args }),
-    )?;
-    Ok(stdout_of(&reply)?.to_string())
+    )
+}
+
+/// One line from a failed command's stderr, for the status line.
+fn failure_text(reply: &Value) -> String {
+    let stderr = reply.get("stderr").and_then(Value::as_str).unwrap_or("");
+    let stdout = reply.get("stdout").and_then(Value::as_str).unwrap_or("");
+    let text = if stderr.trim().is_empty() {
+        stdout
+    } else {
+        stderr
+    };
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    if line.is_empty() {
+        format!(
+            "退出码 {}",
+            reply.get("code").and_then(Value::as_i64).unwrap_or(-1)
+        )
+    } else {
+        line.to_string()
+    }
 }
 
 /// The stdout of a `shell.exec` answer. Exit codes are not a verdict here (see
@@ -674,13 +961,13 @@ fn parse_brew(text: &str) -> Result<Vec<Pkg>, String> {
             .get("current_version")
             .and_then(Value::as_str)
             .unwrap_or("?");
-        pkgs.push(Pkg {
-            manager: Manager::Brew,
-            name: name.to_string(),
+        pkgs.push(Pkg::new(
+            Manager::Brew,
+            name.to_string(),
             current,
-            latest: latest.to_string(),
-            command: Manager::Brew.upgrade(name, false),
-        });
+            latest.to_string(),
+            false,
+        ));
     }
     for cask in array_at(&value, "casks") {
         let name = cask_name(cask);
@@ -692,13 +979,13 @@ fn parse_brew(text: &str) -> Result<Vec<Pkg>, String> {
             .get("current_version")
             .and_then(Value::as_str)
             .unwrap_or("?");
-        pkgs.push(Pkg {
-            manager: Manager::Brew,
-            name: name.clone(),
+        pkgs.push(Pkg::new(
+            Manager::Brew,
+            name.clone(),
             current,
-            latest: latest.to_string(),
-            command: Manager::Brew.upgrade(&name, true),
-        });
+            latest.to_string(),
+            true,
+        ));
     }
     Ok(pkgs)
 }
@@ -720,17 +1007,14 @@ fn parse_npm(text: &str) -> Result<Vec<Pkg>, String> {
         let Some(latest) = info.get("latest").and_then(Value::as_str) else {
             continue;
         };
-        let current = info
-            .get("current")
-            .and_then(Value::as_str)
-            .unwrap_or("?");
-        pkgs.push(Pkg {
-            manager: Manager::Npm,
-            name: name.clone(),
-            current: current.to_string(),
-            latest: latest.to_string(),
-            command: Manager::Npm.upgrade(name, false),
-        });
+        let current = info.get("current").and_then(Value::as_str).unwrap_or("?");
+        pkgs.push(Pkg::new(
+            Manager::Npm,
+            name.clone(),
+            current.to_string(),
+            latest.to_string(),
+            false,
+        ));
     }
     Ok(pkgs)
 }
@@ -742,9 +1026,7 @@ fn parse_pip(text: &str) -> Result<Vec<Pkg>, String> {
     }
     let value: Value =
         serde_json::from_str(trimmed).map_err(|error| format!("无法解析输出：{error}"))?;
-    let items = value
-        .as_array()
-        .ok_or_else(|| "输出不是数组".to_string())?;
+    let items = value.as_array().ok_or_else(|| "输出不是数组".to_string())?;
     let mut pkgs = Vec::new();
     for item in items {
         let Some(name) = item.get("name").and_then(Value::as_str) else {
@@ -755,13 +1037,13 @@ fn parse_pip(text: &str) -> Result<Vec<Pkg>, String> {
             .get("latest_version")
             .and_then(Value::as_str)
             .unwrap_or("?");
-        pkgs.push(Pkg {
-            manager: Manager::Pip,
-            name: name.to_string(),
-            current: current.to_string(),
-            latest: latest.to_string(),
-            command: Manager::Pip.upgrade(name, false),
-        });
+        pkgs.push(Pkg::new(
+            Manager::Pip,
+            name.to_string(),
+            current.to_string(),
+            latest.to_string(),
+            false,
+        ));
     }
     Ok(pkgs)
 }
@@ -968,17 +1250,93 @@ mod tests {
 
     #[test]
     fn row_ids_are_stable_and_distinct_per_manager() {
-        let jq = Pkg {
-            manager: Manager::Brew,
-            name: "jq".into(),
-            current: "1".into(),
-            latest: "2".into(),
-            command: "brew upgrade jq".into(),
-        };
+        let jq = Pkg::new(Manager::Brew, "jq".into(), "1".into(), "2".into(), false);
         let same = jq.clone();
         let mut other = jq.clone();
         other.manager = Manager::Npm;
         assert_eq!(row_id(&jq), row_id(&same));
         assert_ne!(row_id(&jq), row_id(&other));
+    }
+
+    #[test]
+    fn uninstall_commands_match_each_manager() {
+        let formula = Pkg::new(Manager::Brew, "xz".into(), "1".into(), "2".into(), false);
+        assert_eq!(formula.uninstall_args(), ["uninstall", "xz"]);
+        let cask = Pkg::new(
+            Manager::Brew,
+            "raycast".into(),
+            "1".into(),
+            "2".into(),
+            true,
+        );
+        assert_eq!(cask.uninstall_args(), ["uninstall", "--cask", "raycast"]);
+        let npm = Pkg::new(
+            Manager::Npm,
+            "typescript".into(),
+            "1".into(),
+            "2".into(),
+            false,
+        );
+        assert_eq!(npm.uninstall_args(), ["uninstall", "-g", "typescript"]);
+        let pip = Pkg::new(
+            Manager::Pip,
+            "requests".into(),
+            "1".into(),
+            "2".into(),
+            false,
+        );
+        // `-y` matters: the host runs commands with stdin closed.
+        assert_eq!(pip.uninstall_args(), ["uninstall", "-y", "requests"]);
+    }
+
+    #[test]
+    fn a_cache_without_cask_still_loads() {
+        // A cache written by 0.1.x has no `cask`; loading it must not fail.
+        let old = r#"{
+          "pkgs": [{
+            "manager": "Brew",
+            "name": "xz",
+            "current": "5.4",
+            "latest": "5.6",
+            "command": "brew upgrade xz"
+          }],
+          "notes": [],
+          "summary": "1 个可升级"
+        }"#;
+        let cache: Cache = serde_json::from_str(old).unwrap();
+        assert_eq!(cache.pkgs.len(), 1);
+        assert!(!cache.pkgs[0].cask);
+    }
+
+    #[test]
+    fn a_missing_program_is_not_a_failed_command() {
+        assert!(is_missing("/opt/homebrew/bin/brew was not found"));
+        assert!(!is_missing("brew：命令超时"));
+    }
+
+    #[test]
+    fn resolve_prefers_the_absolute_path_that_exists() {
+        // A bare-only list (Windows) has nothing to check on disk.
+        assert_eq!(resolve(&["brew"]), Some("brew"));
+        // On this Mac the absolute Homebrew path exists; on a Mac without it
+        // the function must not fall back to a name that is not on PATH.
+        let programs = Manager::Brew.programs();
+        let resolved = resolve(programs);
+        if std::path::Path::new("/opt/homebrew/bin/brew").is_file() {
+            assert_eq!(resolved, Some("/opt/homebrew/bin/brew"));
+        } else if std::path::Path::new("/usr/local/bin/brew").is_file() {
+            assert_eq!(resolved, Some("/usr/local/bin/brew"));
+        }
+    }
+
+    #[test]
+    fn failure_text_prefers_the_first_stderr_line() {
+        let reply = json!({ "code": 1, "stdout": "", "stderr": "Error: No such keg: /opt/homebrew/Cellar/xz\n" });
+        assert_eq!(
+            failure_text(&reply),
+            "Error: No such keg: /opt/homebrew/Cellar/xz"
+        );
+        let empty = json!({ "code": 2, "stdout": "", "stderr": "" });
+        assert_eq!(failure_text(&empty), "退出码 2");
     }
 }

@@ -1,13 +1,14 @@
 schema = "spark/1"
 id = "dev.flint.deps"
 name = "依赖体检"
-version = "0.1.2"
-description = "检查 brew / npm / pip 的可升级包，显示当前 → 最新版本，复制升级命令"
+version = "0.2.0"
+description = "检查 brew / npm / pip 的可升级包，复制升级命令；确认后卸载单个包"
 entry = "flint-plugin-deps"
 # A check is something you run and then read for a while; the launcher's page
 # closes on the next search, so the results get their own window.
 window = "detached"
 keyword = "deps"
-# ui.window: the result list. shell.exec: brew/npm/pip, one prompt with
-# "always allow". clipboard.write: copying upgrade commands.
+# ui.window: the result list. shell.exec: brew/npm/pip for the read-only
+# scan and for the confirmed uninstall, one prompt with "always allow".
+# clipboard.write: copying upgrade commands. storage.kv: the last scan.
 capabilities = ["ui.window", "shell.exec", "clipboard.write", "storage.kv"]
